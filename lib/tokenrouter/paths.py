@@ -7,6 +7,7 @@ claiming one Chrome version while the browser driving the signup was another.
 """
 import os
 import re
+import shutil
 import subprocess
 
 HOME = os.path.expanduser("~")
@@ -52,53 +53,84 @@ def proxy_pool():
             if line.strip() and not line.strip().startswith("#")]
 
 
-def chrome_bin():
-    """The Chrome the signup drives; also the engine the API calls claim."""
+def _candidates():
+    """Every browser worth trying, best first."""
     explicit = os.environ.get("CHROME_PATH") or os.environ.get("CHROME_BIN")
-    if explicit and os.path.exists(explicit):
-        return explicit
+    if explicit:
+        yield explicit
     base = os.path.join(HOME, ".cache/ms-playwright")
     if os.path.isdir(base):
         builds = sorted((d for d in os.listdir(base) if re.match(r"^chromium-\d+$", d)),
                         key=lambda d: int(d.split("-")[1]), reverse=True)
         for build in builds:
             for sub in ("chrome-linux64", "chrome-linux"):
-                path = os.path.join(base, build, sub, "chrome")
-                if os.path.exists(path):
-                    return path
-    for path in ("/usr/bin/google-chrome-stable", "/usr/bin/google-chrome",
-                 "/usr/bin/chromium", "/usr/bin/chromium-browser"):
-        if os.path.exists(path):
-            return path
-    return None
+                yield os.path.join(base, build, sub, "chrome")
+    names = ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser",
+             "brave", "brave-browser", "brave-origin", "vivaldi", "microsoft-edge")
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            yield found
+    # PATH is not always the caller's PATH (cron, a nix profile, systemd).
+    for prefix in ("/run/current-system/sw/bin", os.path.join(HOME, ".nix-profile/bin"),
+                   os.path.join("/etc/profiles/per-user", os.environ.get("USER", ""), "bin"),
+                   "/usr/local/bin", "/usr/bin"):
+        for name in names:
+            yield os.path.join(prefix, name)
 
 
+def _version_of(binary):
+    """The binary's own version, or "" when it cannot start at all."""
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                             timeout=15)
+    except Exception:
+        return ""
+    found = re.search(r"(\d+\.\d+\.\d+\.\d+)", (out.stdout or "") + (out.stderr or ""))
+    return found.group(1) if found else ""
+
+
+_probed = False
+_bin = None
 _version = None
 
 
+def chrome_bin():
+    """The first candidate that actually starts.
+
+    `--version` is the whole test: a Playwright build on a distro without its
+    shared libs exists, is executable, and dies in the loader. Handing that to
+    the launcher produced "SIGNUP_ERROR:" with nothing after it, so a binary
+    that cannot run is skipped and the next one is tried.
+    """
+    global _probed, _bin, _version
+    if not _probed:
+        _probed = True
+        for path in _candidates():
+            if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+                continue
+            version = _version_of(path)
+            if version:
+                _bin, _version = path, version
+                break
+    return _bin
+
+
 def chrome_version():
-    """The binary's own version, e.g. "141.0.7390.54"; "" when unknown."""
-    global _version
-    if _version is None:
-        _version = ""
-        binary = chrome_bin()
-        if binary:
-            try:
-                out = subprocess.run([binary, "--version"], capture_output=True,
-                                     text=True, timeout=15).stdout
-                found = re.search(r"(\d+\.\d+\.\d+\.\d+)", out)
-                _version = found.group(1) if found else ""
-            except Exception:
-                pass
-    return _version
+    """Version of the browser that will be launched; "" when none can run."""
+    if not _probed:
+        chrome_bin()
+    return _version or ""
 
 
 def user_agent():
     """UA for the API calls, carrying the engine's real version.
 
+    Chromium reports a reduced UA from v110 on ("156.0.0.0", not the full
+    build), so the major is all that is needed to match what the tab sends.
     The literal is only reached by API-only runs (--add/--refresh) on a box
-    with no Chrome installed; every harvest has a binary to read.
+    with no runnable Chromium; every harvest has a binary to read.
     """
-    version = chrome_version() or "159.0.0.0"
+    major = (chrome_version() or "159").split(".")[0]
     return ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            f"(KHTML, like Gecko) Chrome/{version} Safari/537.36")
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36")

@@ -16,9 +16,12 @@ import json
 import os
 import random
 
+import paths
+
 # Real engine version: the browser that actually loads the page. A UA that
-# claims a version the engine does not speak is a mismatch a challenge can see.
-ENGINE_MAJOR = "159"
+# claims a version the engine does not speak is a mismatch a challenge can see,
+# so this follows the binary that will be launched when there is one.
+ENGINE_MAJOR = (paths.chrome_version() or "159").split(".")[0]
 
 # Cloudflare reads fingerprint consistency hard. `light` keeps the native
 # engine identity and only varies the harmless knobs (window, language);

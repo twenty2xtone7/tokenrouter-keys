@@ -62,7 +62,9 @@ def check_paths():
     assert ua.count("Chrome/") == 1 and "AppleWebKit/537.36" in ua
     version = paths.chrome_version()
     if version:
-        assert version in ua, f"UA does not carry the engine version {version}"
+        assert version.split(".")[0] in ua, f"UA does not carry engine {version}"
+    major = ua.split("Chrome/")[1].split(".")[0]
+    assert f"Chrome/{major}.0.0.0 Safari/537.36" in ua, ua
     assert paths.mask("http://user:pw@proxy:8080") == "http://***@proxy:8080"
 
 
