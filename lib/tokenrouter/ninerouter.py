@@ -9,9 +9,12 @@ Reads go straight to 9router's sqlite database (read-only) because the HTTP API
 masks stored API keys; writes go through the local HTTP API, authenticated with
 the CLI token 9router derives from machine-id + cli-secret.
 
-New connections copy the proxy pool of an existing connection in the same node,
-so they reach TokenRouter the same way the rest of that node does (the relay
-egresses from this machine's public IP, which keeps /24 allowlisted keys valid).
+A TokenRouter key is bound to the /24 allowlist it was minted with, so a
+connection only works when the request leaves from this machine's own address.
+Copying a node's proxy pool therefore breaks every key that is added that way:
+9router tests through the relay, TokenRouter sees a foreign address, and the
+connection lands on "Invalid API key or base URL". Proxies are only attached
+when TR_9ROUTER_PROXY_POOL names one on purpose.
 """
 import hashlib
 import json
@@ -159,8 +162,11 @@ def add_key(sk, label, test_status="active"):
         "priority": node["priority"] + 1,
         "testStatus": test_status,
     }
-    if node["proxy"]:
-        payload["proxyPoolId"] = node["proxy"]
+    pool = os.environ.get("TR_9ROUTER_PROXY_POOL", "").strip()
+    if pool:
+        # Opt-in only. A pool moves the request off this machine's /24, which
+        # is exactly the address the key was allowlisted to.
+        payload["proxyPoolId"] = pool
 
     status, res = _api("POST", "/api/providers", payload)
     if status == 201:
