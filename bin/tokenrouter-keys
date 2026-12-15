@@ -664,12 +664,19 @@ def create_account(accs, label):
     """
     # No fixed `tr` prefix or fixed length: the local part is visible to the
     # site, and a repeating shape is another string that clusters accounts.
-    provider = (os.environ.get("TR_MAIL_PROVIDER") or "mailtm").lower()
-    try:
-        box = inboxes.create(provider)
-    except Exception as exc:
-        detail(f"[{label}] {provider} mailbox failed ({exc}); falling back to maildrop")
-        box = inboxes.create("maildrop")
+    # A mailbox the caller exported (TR_MAIL_ADDR/PASS/PROVIDER) wins: the
+    # signup form rejects the disposable domains mail.tm hands out, so the
+    # only way in is an address the site accepts.
+    box = inboxes.Mailbox.from_env()
+    if box:
+        detail(f"[{label}] using the supplied mailbox {box.address}")
+    else:
+        provider = (os.environ.get("TR_MAIL_PROVIDER") or "mailtm").lower()
+        try:
+            box = inboxes.create(provider)
+        except Exception as exc:
+            detail(f"[{label}] {provider} mailbox failed ({exc}); falling back to maildrop")
+            box = inboxes.create("maildrop")
     email, password = box.address, gen_password()
     for key, value in box.to_env().items():
         os.environ[key] = value
