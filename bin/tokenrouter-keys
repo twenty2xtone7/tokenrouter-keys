@@ -297,7 +297,11 @@ def run_browser(mode, email, password, timeout=360):
     env.setdefault("CHROME_PATH", chrome)
     detail(f"  browser {mode} for {email}")
     try:
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        # With -v the helper's own log goes straight to the terminal: its
+        # stderr is otherwise only reported when the run fails, which leaves
+        # the whole form/code stage invisible while it is happening.
+        r = subprocess.run(cmd, stdout=subprocess.PIPE,
+                           stderr=None if VERBOSE else subprocess.PIPE,
                            text=True, timeout=timeout + 120, env=env)
     except FileNotFoundError:
         raise Fail(f"browser helper missing ({py} or {BROWSER_SIGNUP})")
