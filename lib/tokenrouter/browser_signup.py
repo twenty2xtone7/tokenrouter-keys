@@ -918,7 +918,7 @@ async def main():
             tok = await attempt(mode, email, password, timeout, profile)
         except Exception as exc:
             last = exc
-            msg = str(exc).splitlines()[0][:200]
+            msg = str(exc).splitlines()[0][:200] if str(exc).strip() else repr(exc)
             log(f"attempt {k} failed: {msg}")
             shutil.rmtree(profile, ignore_errors=True)
             lower = msg.lower()
@@ -939,7 +939,7 @@ async def main():
                     print(tok, flush=True)
                     return
                 except Exception as exc2:
-                    log(f"login recovery failed: {str(exc2).splitlines()[0][:160]}")
+                    log(f"login recovery failed: {str(exc2).splitlines()[0][:160] or repr(exc2)}")
             if k == 1 and retryable:
                 await asyncio.sleep(3)
                 continue
@@ -953,5 +953,7 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except Exception as exc:
-        log("SIGNUP_ERROR:", str(exc).splitlines()[0][:300])
+        # repr() when str() is empty: TimeoutError and the CDP transport errors
+        # stringify to "", which is how this printed "SIGNUP_ERROR:" alone.
+        log("SIGNUP_ERROR:", str(exc).splitlines()[0][:300] if str(exc).strip() else repr(exc))
         sys.exit(1)

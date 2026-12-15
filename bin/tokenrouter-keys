@@ -48,16 +48,17 @@ except Exception:  # optional: TLS-shaping is a nicety, not a dependency
     _curl_cffi = None
 
 HOME = os.path.expanduser("~")
-BROWSER_SIGNUP = os.path.join(HOME, ".local/lib/tokenrouter/browser_signup.py")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+# A checkout wins over the deployed tree: ./bin/tokenrouter-keys runs the
+# modules beside it, and only an installed CLI (in ~/.local/bin, no sibling)
+# falls back to ~/.local/lib/tokenrouter.
+_CHECKOUT = os.path.join(_HERE, os.pardir, "lib", "tokenrouter")
+BROWSER_SIGNUP = (os.path.normpath(os.path.join(_CHECKOUT, "browser_signup.py"))
+                  if os.path.isdir(_CHECKOUT)
+                  else os.path.join(HOME, ".local/lib/tokenrouter/browser_signup.py"))
 EZ_PY = os.path.join(HOME, ".local/lib/EzSolver/.venv/bin/python")
 
-# A checkout wins over the deployed tree, so running ./bin/tokenrouter-keys
-# always exercises the modules beside it; the deployed copy is the only option
-# for the installed CLI, whose __file__ is ~/.local/bin/.
-_HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path[:0] = [p for p in (os.path.join(_HERE, os.pardir, "lib", "tokenrouter"),
-                            os.path.dirname(BROWSER_SIGNUP))
-                if os.path.isdir(p)]
+sys.path[:0] = [d for d in (os.path.dirname(BROWSER_SIGNUP),) if os.path.isdir(d)]
 
 import ninerouter as nr9  # noqa: E402  (local module next to browser_signup)
 import identity  # noqa: E402  (per-account fingerprint)
@@ -285,8 +286,11 @@ def run_browser(mode, email, password, timeout=360):
         cmd.insert(2, "--login")
     env = dict(os.environ)
     chrome = paths.chrome_bin()
-    if chrome:
-        env.setdefault("CHROME_PATH", chrome)
+    if not chrome:
+        raise Fail("no runnable Chrome/Chromium found: install one or set "
+                   "CHROME_PATH (Firefox forks such as LibreWolf speak no CDP "
+                   "and cannot drive this flow)")
+    env.setdefault("CHROME_PATH", chrome)
     detail(f"  browser {mode} for {email}")
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -302,7 +306,8 @@ def run_browser(mode, email, password, timeout=360):
             tok = line
     if r.returncode != 0 or not tok:
         tail = [l.strip() for l in (r.stderr or "").splitlines() if l.strip()][-4:]
-        raise Fail(f"browser {mode} failed: {' / '.join(tail)[:300]}")
+        why = " / ".join(tail)[:300] or "(no stderr)"
+        raise Fail(f"browser {mode} failed (exit {r.returncode}): {why}")
     detail("  session token captured")
     return tok
 
