@@ -1,0 +1,5 @@
+# Pinned on purpose: curl_cffi's impersonate token names ("chrome154") change
+# between releases, and a token that no longer exists makes every shaped
+# request fall back to urllib's TLS shape without saying so.
+nodriver==0.50.99
+curl_cffi==0.17.1

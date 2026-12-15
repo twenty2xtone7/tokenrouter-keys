@@ -31,8 +31,6 @@ import argparse
 import base64
 import json
 import os
-import random
-import re
 import shutil
 import subprocess
 import sys
@@ -40,14 +38,9 @@ import time
 import urllib.parse
 import urllib.request
 
-CFG = os.path.join(os.path.expanduser("~"), ".config/tokenrouter")
-PROXIES = os.path.join(CFG, "proxies.txt")
-ROUTER_ENV = os.path.join(CFG, "router.env")
-STATE = os.path.join(CFG, "rotate.json")
-ALLOW = os.path.join(CFG, "allow.txt")
+from paths import ALLOW, CFG, IPV4, ROUTER_ENV, STATE, mask, proxy_pool, subnet
 
 VERBOSE = False
-IPV4 = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
 
 def log(*a):
@@ -57,10 +50,6 @@ def log(*a):
 def detail(*a):
     if VERBOSE:
         print(*a, file=sys.stderr, flush=True)
-
-
-def subnet(ip):
-    return ".".join(ip.split(".")[:3]) + ".0/24" if ip else ""
 
 
 # --------------------------------------------------------------------------
@@ -134,21 +123,6 @@ def extend_allow(ip):
 # strategies: each returns True when it believes the route moved
 # --------------------------------------------------------------------------
 
-def proxy_pool():
-    if not os.path.exists(PROXIES):
-        return []
-    out = []
-    for raw in open(PROXIES, encoding="utf-8"):
-        line = raw.strip()
-        if line and not line.startswith("#"):
-            out.append(line)
-    return out
-
-
-def mask(url):
-    return re.sub(r"//[^@/]+@", "//***@", url)
-
-
 def try_proxy(state):
     pool = proxy_pool()
     if not pool:
@@ -215,7 +189,7 @@ def router_conf():
 
 def try_router(config):
     """Reboot the CPE; the mobile WAN comes back with a new address."""
-    conf = router_conf()
+    conf = config or router_conf()
     if not conf.get("url") or not conf.get("pass"):
         detail("router: no router.env (url/user/pass), skipped")
         return False
@@ -376,6 +350,19 @@ def try_wifi(iface):
 # chain
 # --------------------------------------------------------------------------
 
+# The environment a strategy is allowed to hand to the rest of the run.
+ROUTE_ENV = ("TR_PROXY", "TR_ROTATE_OWNED", "TR_ROTATE_PROXY_IP")
+
+
+def _restore_env(saved):
+    """Put the route back the way a strategy found it."""
+    for key, value in saved.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
 def chain_names():
     raw = os.environ.get("TR_ROTATE_CHAIN", "").strip()
     if raw:
@@ -395,9 +382,12 @@ def rotate(chain=None, wait=None, verify=True):
               "strategy": None, "proxy": before_proxy, "changed": False}
 
     if before_proxy:
-        # An explicit route wins: measure it, never silently swap it.
+        # An explicit route wins: measure it, never silently swap it. Compare
+        # /24 against /24 -- `last_ip` is stored as one, so a bare IP on the
+        # left made this say "changed" on every single run.
         result.update(ok=True, after=before_ip, strategy="env", proxy=before_proxy,
-                      changed=before_ip != state.get("last_ip", ""))
+                      changed=bool(before_ip)
+                      and subnet(before_ip) != state.get("last_ip", ""))
         detail(f"TR_PROXY is set; egress {before_ip}")
         return result
 
@@ -405,6 +395,10 @@ def rotate(chain=None, wait=None, verify=True):
     iface = os.environ.get("TR_WIFI_IFACE") or "wlp1s0"
     for name in (chain or chain_names()):
         attempted, hint_ip = False, ""
+        # A strategy that fails to move the address must not leave its route
+        # behind: the next strategy would then be measured through the proxy
+        # the previous one abandoned.
+        saved_env = {k: os.environ.get(k) for k in ROUTE_ENV}
         try:
             if name == "proxy":
                 attempted, hint_ip = try_proxy(state)
@@ -423,6 +417,7 @@ def rotate(chain=None, wait=None, verify=True):
         except Exception as exc:
             detail(f"{name}: {type(exc).__name__}: {exc}")
         if not attempted:
+            _restore_env(saved_env)
             state.setdefault("failed", {})[name] = int(time.time())
             continue
 
@@ -450,6 +445,7 @@ def rotate(chain=None, wait=None, verify=True):
                 os.environ["TR_ROTATE_IP"] = now_ip
                 result["ok"] = True
                 return result
+        _restore_env(saved_env)
         detail(f"{name}: no address change after {wait:.0f}s, next strategy")
 
     save_state(state)

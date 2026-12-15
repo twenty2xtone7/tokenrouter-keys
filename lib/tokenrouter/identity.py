@@ -25,6 +25,10 @@ ENGINE_MAJOR = "159"
 # `full` adds OS/GPU shims and is an opt-in for experiments.
 MODE = os.environ.get("TR_IDENTITY_MODE", "light").lower()
 
+
+class IdentityError(Exception):
+    """A stored fingerprint exists but cannot be read back."""
+
 MAC = "Macintosh; Intel Mac OS X 10_15_7"
 WIN = "Windows NT 10.0; Win64; x64"
 LIN = "X11; Linux x86_64"
@@ -152,8 +156,13 @@ class Identity:
         if raw:
             try:
                 return cls(json.loads(raw))
-            except Exception:
-                pass
+            except Exception as exc:
+                # Generating a replacement here is how a login ends up looking
+                # like a different machine than the signup that created the
+                # account. Refuse; the caller can move the stored file aside.
+                raise IdentityError(
+                    f"TR_IDENTITY is set but unreadable ({type(exc).__name__}: "
+                    f"{exc}); refusing to act as a different machine") from exc
         return cls.generate()
 
     def to_env(self):

@@ -26,6 +26,8 @@ import time
 import urllib.error
 import urllib.request
 
+import paths
+
 MAILTM = "https://api.mail.tm"
 MAILDROP = "https://api.maildrop.cc/graphql"
 CODE_RE = re.compile(r"\b(\d{6,8})\b")
@@ -38,8 +40,7 @@ class MailError(Exception):
 def _http(url, payload=None, token=None, method=None, timeout=25):
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {"Content-Type": "application/json", "Accept": "application/json",
-               "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                             "(KHTML, like Gecko) Chrome/159.0.8154.6 Safari/537.36"}
+               "User-Agent": paths.user_agent()}
     if token:
         headers["Authorization"] = "Bearer " + token
     # mail.tm answers 429 when two calls land in the same second, and a few
@@ -167,8 +168,8 @@ def _maildrop_messages(box):
     _, res = _http(MAILDROP, {"query": query, "variables": {"m": box.local}})
     msgs = ((res or {}).get("data") or {}).get("inbox") or []
     return [{"id": m["id"], "subject": m.get("subject", ""),
-             "from": m.get("headerfrom", ""), "date": m.get("date", ""),
-             "text": m.get("subject", "")} for m in msgs]
+             "from": m.get("headerfrom", ""), "date": m.get("date", "")}
+            for m in msgs]
 
 
 def messages(box):
@@ -177,9 +178,13 @@ def messages(box):
 
 def message_text(box, mid):
     if box.provider == "maildrop":
-        query = ("query($m:String!,$id:String!){message(mailbox:$m,id:$id){data}}")
+        query = ("query($m:String!,$id:String!)"
+                 "{message(mailbox:$m,id:$id){subject data}}")
         _, res = _http(MAILDROP, {"query": query, "variables": {"m": box.local, "id": mid}})
-        return str(((res or {}).get("data") or {}).get("message") or "")
+        msg = ((res or {}).get("data") or {}).get("message") or {}
+        if not isinstance(msg, dict):
+            return str(msg)
+        return f"{msg.get('subject', '')} {msg.get('data', '')}"
     _, body = _http(f"{MAILTM}/messages/{mid}", token=box.token)
     return " ".join(str(body.get(k, "")) for k in ("subject", "text", "intro"))
 
@@ -201,9 +206,13 @@ def latest_code(box, since=None):
         return None
     hits = [m for m in msgs if _tokenrouter(m)]
     for msg in reversed(hits):
-        text = message_text(box, msg["id"]) if box.provider == "mailtm" else msg["subject"]
-        joined = f"{msg.get('subject','')} {text}"
-        found = CODE_RE.findall(joined)
+        # Both providers carry the code in the body. Maildrop used to be read
+        # from the subject alone, so a body-only code looked like no mail.
+        try:
+            text = message_text(box, msg["id"])
+        except MailError:
+            continue
+        found = CODE_RE.findall(f"{msg.get('subject', '')} {text}")
         if found:
             return found[-1]
     return None

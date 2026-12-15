@@ -1,9 +1,9 @@
 """Push TokenRouter keys into 9router's TokenRouter endpoints, balanced.
 
-9router holds two custom OpenAI-compatible nodes that both point at
-api.tokenrouter.com: DeepSeek-TR and DeepSeek-TR-2. Every newly minted key is
-added to whichever node currently has fewer keys, so the two stay even, and a
-key that is already present in either node is skipped.
+9router holds the custom OpenAI-compatible nodes named in
+``~/.config/tokenrouter/nodes.txt`` (or ``TR_9ROUTER_NODES``). Every newly
+minted key is added to whichever of them currently has fewer keys, so they stay
+even, and a key that is already present in any node is skipped.
 
 Reads go straight to 9router's sqlite database (read-only) because the HTTP API
 masks stored API keys; writes go through the local HTTP API, authenticated with
@@ -20,7 +20,8 @@ import sqlite3
 import urllib.error
 import urllib.request
 
-NODES = ("DeepSeek-TR", "DeepSeek-TR-2")
+from paths import NODES_FILE
+
 CONF = os.path.expanduser("~/.9router")
 DB = os.path.join(CONF, "db/data.sqlite")
 BASE = "http://127.0.0.1:20128"
@@ -28,6 +29,29 @@ BASE = "http://127.0.0.1:20128"
 
 class Error(Exception):
     pass
+
+
+def _load_nodes():
+    """Target node names, from config rather than a hardcoded pair.
+
+    TR_9ROUTER_NODES wins (comma separated); otherwise one name per line in
+    ~/.config/tokenrouter/nodes.txt, `#` comments and blanks ignored. A 9router
+    re-install renames provider nodes, so a literal in here only goes stale -
+    an empty result raises from counts()/add_key() instead.
+    """
+    env = os.environ.get("TR_9ROUTER_NODES", "")
+    if env.strip():
+        return tuple(n.strip() for n in env.split(",") if n.strip())
+    try:
+        with open(NODES_FILE, encoding="utf-8") as f:
+            raw = f.read()
+    except OSError:
+        return ()
+    return tuple(n.strip() for n in raw.splitlines()
+                 if n.strip() and not n.lstrip().startswith("#"))
+
+
+NODES = _load_nodes()
 
 
 def _cli_token():
@@ -96,8 +120,14 @@ def _snapshot():
 
 
 def counts():
-    """{node name: number of keys it holds} - used for the tidy summary."""
+    """{node name: number of keys it holds} - used for the tidy summary.
+
+    Raises rather than returning {} when no configured node exists, so a stale
+    name list cannot pass for "no keys".
+    """
     state = _snapshot()
+    if not state:
+        raise Error(f"9router node(s) not found: {', '.join(NODES) or 'none configured'}")
     return {name: len(node["keys"]) for name, node in state.items()}
 
 
@@ -108,11 +138,13 @@ def add_key(sk, label, test_status="active"):
     key, which stays unique even when an account mints keys across runs.
     Raises Error when 9router cannot be reached or the node is missing.
     """
+    if not NODES:
+        raise Error("no 9router node names configured (set TR_9ROUTER_NODES or "
+                    f"write one per line in {NODES_FILE})")
     state = _snapshot()
-    if len(state) != len(NODES):
-        missing = [n for n in NODES if n not in state]
-        if missing:
-            raise Error(f"9router node(s) not found: {', '.join(missing)}")
+    missing = [n for n in NODES if n not in state]
+    if missing:
+        raise Error(f"9router node(s) not found: {', '.join(missing)}")
 
     for name, node in state.items():
         if sk in node["keys"]:
