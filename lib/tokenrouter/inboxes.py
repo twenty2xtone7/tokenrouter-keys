@@ -108,6 +108,21 @@ def random_local(prefix=""):
     return (prefix or secrets.choice(string.ascii_lowercase)) + body
 
 
+def alias(box, tag):
+    """user+tag@domain — one inbox, one address per account.
+
+    Plus addressing reaches the same mailbox at Gmail, Outlook and Fastmail,
+    so the site sees a distinct address while the reader keeps a single inbox.
+    TR_MAIL_ALIAS=0 keeps the supplied address untouched.
+    """
+    local, _, domain = box.address.partition("@")
+    tag = re.sub(r"[^a-z0-9]", "", (tag or "").lower())
+    if not domain or not tag or os.environ.get("TR_MAIL_ALIAS") == "0":
+        return box
+    return Mailbox(box.provider, f"{local.split('+', 1)[0]}+{tag}@{domain}",
+                   box.password, box.token)
+
+
 def create_maildrop():
     return Mailbox("maildrop", f"{random_local()}@maildrop.cc")
 
@@ -232,7 +247,8 @@ def _imap_scan(box):
                     continue
                 msg = email.message_from_bytes(got[0][1])
                 found.append({"id": uid.decode(), "subject": _header(msg, "Subject"),
-                              "from": _header(msg, "From"), "date": _header(msg, "Date"),
+                              "from": _header(msg, "From"), "to": _header(msg, "To"),
+                              "date": _header(msg, "Date"),
                               "text": _imap_body(msg)})
         finally:
             try:
@@ -280,6 +296,16 @@ def _tokenrouter(msg):
     return "tokenrouter" in blob or "token router" in blob
 
 
+def _to_me(msg, box):
+    """Was this message sent to this account's address?
+
+    A shared inbox (one Gmail, plus-addressed per account) holds other flow's
+    mail too, and a 6-digit code from something else is a wrong answer.
+    """
+    to = (msg.get("to") or "").lower()
+    return bool(to) and box.address.lower() in to
+
+
 def latest_code(box, since=None):
     """Newest TokenRouter verification code in the box, or None.
 
@@ -290,7 +316,7 @@ def latest_code(box, since=None):
         msgs = messages(box)
     except MailError:
         return None
-    hits = [m for m in msgs if _tokenrouter(m)]
+    hits = [m for m in msgs if _tokenrouter(m) or _to_me(m, box)]
     if not hits:
         # A box minted seconds ago holds only this flow's mail. The sender
         # filter is a preference, not a gate: TokenRouter's mailer is the

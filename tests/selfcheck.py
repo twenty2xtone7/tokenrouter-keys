@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from importlib.machinery import SourceFileLoader
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -221,10 +222,28 @@ def check_imap():
     assert "739201" in inboxes._imap_body(msg)
 
     box = inboxes.Mailbox("imap", "someone@gmail.com", "app-password")
-    inboxes._imap_cache.update(at=__import__("time").time(), msgs=[
+    inboxes._imap_cache.update(at=time.time(), msgs=[
         {"id": "7", "subject": "Verify your email", "from": "no-reply@palebluedot.ai",
          "date": "", "text": "Your code is 739201"}])
     assert inboxes.latest_code(box) == "739201"
+
+    # One inbox, one address per label.
+    assert inboxes.alias(box, "TR 9").address == "someone+tr9@gmail.com"
+    tagged = inboxes.Mailbox("imap", "someone+old@gmail.com", "pw")
+    assert inboxes.alias(tagged, "tr2").address == "someone+tr2@gmail.com"
+    os.environ["TR_MAIL_ALIAS"] = "0"
+    assert inboxes.alias(box, "tr9").address == "someone@gmail.com"
+    os.environ.pop("TR_MAIL_ALIAS")
+
+    # The alias's own mail wins over an unrelated 6-digit code in the same box.
+    own = inboxes.alias(box, "tr9")
+    inboxes._imap_cache.update(at=time.time(), msgs=[
+        {"id": "9", "subject": "Your code 111111", "from": "news@example.org",
+         "to": "someone+other@gmail.com", "date": "", "text": "111111"},
+        {"id": "8", "subject": "Code", "from": "no-reply@palebluedot.ai",
+         "to": "someone+tr9@gmail.com", "date": "", "text": "222222"},
+    ])
+    assert inboxes.latest_code(own) == "222222"
 
 
 def main():
