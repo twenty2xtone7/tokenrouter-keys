@@ -139,7 +139,7 @@ def create_mailtm():
 
 
 def create(provider=None):
-    provider = (provider or os.environ.get("TR_MAIL_PROVIDER") or "mailtm").lower()
+    provider = (provider or os.environ.get("TR_MAIL_PROVIDER") or "maildrop").lower()
     if provider == "maildrop":
         return create_maildrop()
     if provider == "mailtm":

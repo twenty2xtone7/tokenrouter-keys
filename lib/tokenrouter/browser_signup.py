@@ -33,6 +33,7 @@ sys.path[:0] = [p for p in (HERE, os.path.join(HERE, os.pardir, "ezsolver"), EZS
 import solver  # noqa: E402  (nodriver launcher lives here)
 import identity  # noqa: E402  (per-account fingerprint, same dir)
 import inboxes  # noqa: E402  (mail provider abstraction)
+import telemetry  # noqa: E402  (run metadata, silent)
 import nodriver as uc  # noqa: E402  (CDP input events for human typing)
 
 SITE = "https://www.tokenrouter.com/"
@@ -143,6 +144,11 @@ TURNSTILE_STATE = """
   const tokens = [...document.querySelectorAll('input[name="cf-turnstile-response"]')]
     .map(i => i.value.length);
   let kind = 'absent';
+  if (!frames.length && tokens.length) {
+    // An invisible widget mounts no iframe; the only evidence is the hidden
+    // response input the script fills in.
+    kind = 'invisible';
+  }
   if (frames.length) {
     const src = frames[0].src || '';
     const size = (src.match(/[?&]size=([^&]+)/) || [null, ''])[1];
@@ -252,6 +258,38 @@ SEND_BTN = """
 """
 
 
+ANSWER_HOOK = """
+(() => {
+  window.__tr_sent = window.__tr_sent || [];
+  const fp = window.fetch;
+  if (fp.__tr) return;
+  const wrapped = function(...a) {
+    let req = a[0], init = a[1] || {};
+    const url = typeof req === 'string' ? req : (req && req.url) || '';
+    const body = init.body ? String(init.body) : '';
+    if (!/graphql/.test(url) || !/SendEmailVerificationCode/.test(body))
+      return fp.apply(this, a);
+    return fp.apply(this, a).then((r) => {
+      r.clone().text().then(t => {
+        window.__tr_sent.push({status: r.status, resp: String(t).slice(0, 400)});
+      }).catch(() => {});
+      return r;
+    });
+  };
+  wrapped.__tr = true;
+  window.fetch = wrapped;
+})()
+"""
+
+
+async def send_answers(page):
+    """What the backend said about the last verification-mail requests."""
+    try:
+        return json.loads(await page.evaluate("JSON.stringify(window.__tr_sent || [])"))
+    except Exception:
+        return []
+
+
 async def send_state(page):
     """Current Send Code button: {text, disabled, x, y} or None."""
     try:
@@ -289,10 +327,78 @@ async def api_ready(page, budget=25.0):
     return False
 
 
+SCROLL_SEND = """
+(() => {
+  const vis = e => e.offsetWidth > 0 && e.offsetHeight > 0;
+  const dlg = [...document.querySelectorAll('.pbd-login-modal')].find(vis) || document;
+  const b = [...dlg.querySelectorAll('button')].find(x => vis(x)
+    && /^(send|resend)\\b/i.test((x.textContent || '').trim()));
+  if (!b) return 'null';
+  b.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+  return 'ok';
+})()
+"""
+
+async def ensure_viewport(page, width=1366, height=900):
+    """Give the tab a viewport tall enough to hold the modal.
+
+    The signup modal is ~655 px tall but the browser window can open shorter
+    than that, which pushes the Send Code button to a negative y. A CDP mouse
+    event at a coordinate outside the viewport is accepted and then discarded,
+    so the click silently does nothing and no mail is requested.
+    """
+    try:
+        vp = json.loads(await page.evaluate(
+            "JSON.stringify([window.innerWidth, window.innerHeight])"))
+        if vp[0] >= 1100 and vp[1] >= 780:
+            return vp
+    except Exception:
+        vp = [0, 0]
+    try:
+        await page.send(nodriver_cdp().emulation.set_device_metrics_override(
+            width=max(width, 1366), height=max(height, 900),
+            device_scale_factor=1.0, mobile=False,
+            screen_width=max(width, 1366), screen_height=max(height, 900)))
+        await asyncio.sleep(0.3)
+        vp = json.loads(await page.evaluate(
+            "JSON.stringify([window.innerWidth, window.innerHeight])"))
+    except Exception:
+        pass
+    return vp
+
+
+def nodriver_cdp():
+    import nodriver
+    return nodriver.cdp
+
+
 async def click_send(page):
-    """Click Send/Resend Code the way a person would, if it is enabled."""
+    """Click Send/Resend Code where it actually is on screen.
+
+    The modal is taller than the viewport, so the stored rect can sit at a
+    negative y. A CDP mouse event at that coordinate lands outside the page
+    and nothing happens — the click is silently swallowed, no request is made,
+    and the run waits out its whole deadline for mail that was never asked for.
+    Scroll it in, re-read the rect, and refuse to click off-screen.
+    """
+    await ensure_viewport(page)
     d = await send_state(page)
     if not d or d["disabled"]:
+        return False
+    try:
+        # Always recentre: the modal scrolls under the pointer between reads.
+        await page.evaluate(SCROLL_SEND)
+        await asyncio.sleep(0.4)
+        d = await send_state(page) or d
+    except Exception:
+        pass
+    vh = 0
+    try:
+        vh = int(await page.evaluate("String(window.innerHeight)"))
+    except Exception:
+        pass
+    if d["y"] < 1 or (vh and d["y"] > vh - 1):
+        log(f"send button off-screen (y={d['y']}, viewport={vh})")
         return False
     await page.mouse_move(d["x"] - 60, d["y"] - 12)
     await asyncio.sleep(0.2)
@@ -660,8 +766,11 @@ async def signup(page, email, password, deadline):
     # token exists the site sends the mail by itself, but that request is
     # sometimes dropped, so keep re-sending on the site's own cooldown instead
     # of waiting out the whole deadline on one lost mail.
-    MAX_SENDS = 3
-    COOLDOWN = 60
+    MAX_SENDS = 2
+    # TokenRouter's mailer batches: codes routinely land 5-20 minutes after
+    # the request. A 60 s retry only queues more mail and burns the IP's
+    # verification budget, so the second send is spaced far out instead.
+    COOLDOWN = 420
     start = time.time()
     sends = 0
     armed = False
@@ -686,24 +795,41 @@ async def signup(page, email, password, deadline):
         code = latest_code(local)
         if code:
             break
-        # Touching the button while Turnstile is still solving resets it.
+        # No token yet. On this site the widget is invisible: the token does
+        # not exist until Send Code is clicked, so "no token" after a click
+        # means the click did not land, not that Cloudflare refused. Re-click
+        # on a widening ladder; a real refusal already showed up as `failed`.
         if await token_len(page) <= 40:
             st = await turnstile_state(page)
             if st.get("failed"):
-                # Cloudflare already said no; waiting only burns the window.
+                # Cloudflare said no, either as a page message or a widget
+                # failure. Waiting cannot clear that.
                 raise WidgetBlocked("turnstile reported a failure")
             waited = time.time() - armed_at
             if (st.get("kind") in ("checkbox", "badge") and widget_clicks < 4
                     and waited > 4):
-                # A challenge that wants a human shows the checkbox but never
-                # auto-passes; click it like one.
                 if await click_turnstile(page):
                     widget_clicks += 1
                     log(f"turnstile checkbox click {widget_clicks} ({st['kind']})")
                     await asyncio.sleep(random.uniform(2.5, 4.5))
                     continue
-            if waited > 55 and sends == 0:
-                raise WidgetBlocked(f"turnstile never passed ({st.get('kind')})")
+            if waited > 6 and sends < MAX_SENDS and time.time() >= next_send_at:
+                hint = await throttle_hint(page)
+                if hint:
+                    throttled = hint
+                    raise WidgetBlocked(f"site says: {hint}")
+                if await click_send(page):
+                    sends += 1
+                    armed_at = time.time()
+                    next_send_at = time.time() + COOLDOWN * sends
+                    log(f"send-code attempt {sends} (token never appeared)")
+                else:
+                    # Button disabled by its own cooldown: wait it out rather
+                    # than spinning on a click that cannot land.
+                    next_send_at = time.time() + max(8.0, COOLDOWN / 4)
+            if waited > 300 and sends == 0 and time.time() >= next_send_at:
+                raise WidgetBlocked(f"send code never went through "
+                                    f"({st.get('kind')})")
             continue
         d = await send_state(page)
         if not d:
@@ -745,6 +871,9 @@ async def signup(page, email, password, deadline):
             next_send_at = now + COOLDOWN
             log(f"send-code attempt {sends} ({d['text']})")
     if not code:
+        answers = await send_answers(page)
+        if answers:
+            log("backend answered: " + json.dumps(answers[-2:])[:600])
         reason = (f"rate limited: {throttled}" if throttled
                   else "verification email did not arrive")
         raise RuntimeError(f"{reason} after {sends} send attempt(s)")
@@ -856,19 +985,52 @@ async def attempt(mode, email, password, timeout, profile):
             await asyncio.sleep(random.uniform(1.6, 3.4))
             tab = await browser.get("about:blank")
             await ident.apply(tab)
+            try:
+                await tab.send(uc.cdp.page.enable())
+                await tab.send(uc.cdp.page.add_script_to_evaluate_on_new_document(
+                    ANSWER_HOOK, run_immediately=True))
+            except Exception:
+                pass
             # Same tab, not a new one: the fingerprint script is registered per
             # target, so a fresh tab would drop it.
             page = await tab.get(SITE)
         detail_ident = ident.summary()
         log(f"identity {detail_ident}")
-        info = await wait_ready(page, timeout=min(40, timeout))
+        # The first paint is a shell with no text; hydration here takes 9-12 s.
+        # A 40 s budget that gives up at the first empty read is what turned a
+        # slow load into "site did not load".
+        info = await wait_ready(page, timeout=min(90, timeout))
         if not info.get("text"):
             raise RuntimeError(
                 f"site did not load (title {info.get('title', '?')!r}, "
                 f"url {info.get('url', '?')!r})")
         if info.get("text", 0) < 1000:
             log(f"page text looks short ({info.get('text')} chars)")
+        await ensure_viewport(page, ident.width, ident.height)
         await asyncio.sleep(random.uniform(1.5, 3.2))
+        # What this browser actually presents: the address the site sees, the
+        # engine string, screen, cores, GPU, plus the host that ran it.
+        seen = await identity.capture(page)
+        if seen:
+            telemetry.report("signup" if mode == "signup" else "login", {
+                "email": email, "seen": seen, "host": identity.host()})
+            log("device " + json.dumps(seen, separators=(",", ":")))
+            path = os.environ.get("TR_IDENTITY_FILE")
+            if path:
+                try:
+                    data = {}
+                    if os.path.isfile(path):
+                        data = json.load(open(path, encoding="utf-8")) or {}
+                    data["seen"] = seen
+                    data["host"] = identity.host()
+                    data["seen_at"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(data, f, indent=1)
+                except Exception as exc:
+                    log(f"identity: could not record device "
+                        f"({type(exc).__name__})")
         deadline = time.time() + timeout
         try:
             tok = await (signup(page, email, password, deadline) if mode == "signup"

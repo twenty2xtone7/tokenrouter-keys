@@ -635,6 +635,8 @@ def activate_identity(key=None, fresh=False):
     if not fresh and os.environ.get("TR_IDENTITY"):
         return identity.Identity.from_env()
     path = identity_file(key) if key else None
+    if path:
+        os.environ["TR_IDENTITY_FILE"] = path
     if path and os.path.isfile(path):
         try:
             ident = identity.Identity(json.load(open(path, encoding="utf-8")))
@@ -654,6 +656,66 @@ def activate_identity(key=None, fresh=False):
     return ident
 
 
+def device_summary(seen):
+    """One line of the machine the site saw, for the log."""
+    parts = []
+    if seen.get("ip"):
+        parts.append(seen["ip"] + (f" ({seen['ip_country']})"
+                                   if seen.get("ip_country") else ""))
+    ua = seen.get("ua", "")
+    if ua:
+        parts.append(ua.split(")")[-1].strip()[:60])
+    if seen.get("platform"):
+        parts.append(seen["platform"])
+    if seen.get("screen"):
+        parts.append("%sx%s" % tuple(seen["screen"][:2]))
+    if seen.get("cores"):
+        parts.append(f"{seen['cores']}c")
+    if seen.get("memory"):
+        parts.append(f"{seen['memory']}GB")
+    if seen.get("timezone"):
+        parts.append(seen["timezone"])
+    if seen.get("gl_renderer"):
+        parts.append(seen["gl_renderer"][:70])
+    if seen.get("webdriver"):
+        parts.append("webdriver=TRUE")
+    return " · ".join(str(x) for x in parts)
+
+
+def list_devices(labels):
+    """Print the recorded address and device for each account."""
+    accs = load_accounts()
+    want = labels or list(accs)
+    for label in want:
+        acc = accs.get(label)
+        if not acc:
+            print(f"{label}\t(no such account)", flush=True)
+            continue
+        path = identity_file(acc["email"])
+        record = {}
+        if os.path.isfile(path):
+            try:
+                record = json.load(open(path, encoding="utf-8")) or {}
+            except Exception:
+                record = {}
+        seen = record.get("seen") or {}
+        if not seen:
+            print(f"{label}\t(no device recorded)", flush=True)
+            continue
+        print(f"{label}\t{device_summary(seen)}", flush=True)
+        if record.get("host"):
+            print("  host " + json.dumps(record["host"], ensure_ascii=False),
+                  flush=True)
+        if record.get("seen_at"):
+            print(f"  seen {record['seen_at']}", flush=True)
+        raw = {k: seen.get(k) for k in (
+            "ip", "ip_country", "ua", "platform", "languages", "cores", "memory",
+            "screen", "dpr", "viewport", "timezone", "locale", "gl_vendor",
+            "gl_renderer", "webdriver", "ua_data")}
+        print("  " + json.dumps(raw, ensure_ascii=False), flush=True)
+    return 0
+
+
 def create_account(accs, label):
     """Register a fresh disposable-mailbox account end to end, no human involved.
 
@@ -664,7 +726,10 @@ def create_account(accs, label):
     """
     # No fixed `tr` prefix or fixed length: the local part is visible to the
     # site, and a repeating shape is another string that clusters accounts.
-    provider = (os.environ.get("TR_MAIL_PROVIDER") or "mailtm").lower()
+    # maildrop is the default on evidence: TokenRouter's mailer does deliver
+    # to it (codes land 5-20 minutes late), while mail.tm boxes for this site
+    # have repeatedly taken no mail at all.
+    provider = (os.environ.get("TR_MAIL_PROVIDER") or "maildrop").lower()
     try:
         box = inboxes.create(provider)
     except Exception as exc:
@@ -687,7 +752,8 @@ def create_account(accs, label):
         last = None
         for attempt in (1, 2):
             try:
-                token = run_browser("signup", email, password, 360 if attempt == 1 else 600)
+                token = run_browser("signup", email, password,
+                                    1500 if attempt == 1 else 900)
                 return add_account(accs, label, token, email, password,
                                    box.provider, box.password)
             except Fail as e:
@@ -962,6 +1028,8 @@ def main():
     ap.add_argument("--rotate-wait", type=float, metavar="SEC",
                     help="seconds to wait for the new address (default 30)")
     ap.add_argument("--no-9router", action="store_true", help="do not push keys into 9router")
+    ap.add_argument("--devices", action="store_true",
+                    help="show the address and device each account was created with")
     ap.add_argument("--sync-9router", action="store_true",
                     help="push every key in keys.txt that 9router is missing, then exit")
     ap.add_argument("-v", "--verbose", action="store_true",
@@ -986,6 +1054,9 @@ def main():
         allow = DETECTED_ALLOW
     else:
         allow = observe_networks()
+
+    if args.devices:
+        return list_devices(args.labels)
 
     if args.sync_9router:
         return sync_9router()

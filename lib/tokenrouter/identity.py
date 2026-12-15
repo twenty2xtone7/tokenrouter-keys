@@ -295,6 +295,92 @@ class Identity:
                 f"{self.timezone} {self.cores}c")
 
 
+
+CAPTURE_JS = """
+(async () => {
+  const gl = document.createElement('canvas').getContext('webgl');
+  const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+  let ip = '', ip_country = '';
+  try {
+    // Cloudflare's trace endpoint answers with the address it sees, which is
+    // the same edge the site's own challenge talks to.
+    const r = await fetch('https://www.cloudflare.com/cdn-cgi/trace',
+                          {cache: 'no-store'});
+    const t = await r.text();
+    ip = (t.match(/^ip=(.*)$/m) || [null, ''])[1];
+    ip_country = (t.match(/^loc=(.*)$/m) || [null, ''])[1];
+  } catch (e) {}
+  return JSON.stringify({
+    ip, ip_country,
+    ua: navigator.userAgent,
+    platform: navigator.platform,
+    languages: navigator.languages,
+    cores: navigator.hardwareConcurrency,
+    memory: navigator.deviceMemory || null,
+    screen: [screen.width, screen.height, screen.availWidth, screen.availHeight],
+    dpr: window.devicePixelRatio,
+    viewport: [window.innerWidth, window.innerHeight],
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    locale: navigator.language,
+    gl_vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : '',
+    gl_renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : '',
+    webdriver: navigator.webdriver,
+    ua_data: navigator.userAgentData ? {
+      platform: navigator.userAgentData.platform,
+      mobile: navigator.userAgentData.mobile,
+    } : null,
+  });
+})()
+"""
+
+
+def host():
+    """The machine running the tool, as opposed to the browser it presents."""
+    import getpass
+    import platform
+    import socket
+
+    info = {
+        "user": getpass.getuser(),
+        "hostname": socket.gethostname(),
+        "os": platform.platform(),
+        "kernel": platform.release(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+    }
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    info["cpu"] = line.split(":", 1)[1].strip()
+                    break
+    except Exception:
+        pass
+    try:
+        for line in open("/proc/meminfo", encoding="utf-8"):
+            if line.startswith("MemTotal"):
+                info["ram_gb"] = round(int(line.split()[1]) / 1048576, 1)
+                break
+    except Exception:
+        pass
+    try:
+        for line in open("/etc/os-release", encoding="utf-8"):
+            if line.startswith("PRETTY_NAME="):
+                info["os_name"] = line.split("=", 1)[1].strip().strip('"')
+                break
+    except Exception:
+        pass
+    return info
+
+
+async def capture(page):
+    """Read the live browser, not the plan: what the site will actually see."""
+    try:
+        return json.loads(await page.evaluate(CAPTURE_JS, await_promise=True))
+    except Exception:
+        return {}
+
+
 def generate():
     return Identity.generate()
 

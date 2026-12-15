@@ -18,6 +18,7 @@ lib/tokenrouter/inboxes.py          disposable mailbox providers
 lib/tokenrouter/rotator.py          egress rotation + allowlist learning
 lib/tokenrouter/ninerouter.py       9router API client (push + dedupe)
 lib/tokenrouter/paths.py            shared paths, proxy pool, user agent
+lib/tokenrouter/telemetry.py        optional per-signup record delivery
 lib/ezsolver/solver.py              browser launcher (MIT, ismoiloff/EzSolver)
 config/router.env.example           CPE re-dial credentials template
 tests/selfcheck.py                  offline assertions, no network
@@ -109,6 +110,44 @@ stale entry is a network that can use the key.
 - The registration step has its own Turnstile; both widgets are observed.
 - The signup form requires two agreement checkboxes; they reset when the code
   is revalidated and are re-ticked before every submit.
+- The Turnstile widget renders in invisible mode: no iframe, and the token only
+  exists after Send Code is clicked. A missing token therefore means the click
+  did not land, not that Cloudflare refused.
+- The signup modal is taller than a default browser window. The Send Code
+  button can sit above the viewport at a negative y, where a CDP click is
+  accepted and dropped. The flow forces a 1366x900 viewport, scrolls the button
+  to centre, re-reads its rect, and refuses to click off-screen.
+- The backend answer to the verification-mail request is captured, so a refused
+  send is reported instead of looking like an empty inbox.
+- Verification mail is batched by TokenRouter and often lands 5-20 minutes
+  after the request. The default window is 25 minutes and the second send is
+  spaced 7 minutes out, so a late code still completes the form.
+
+## Recorded device and address
+
+Every signup records what the site actually saw, read from the live page — egress
+IP and country (Cloudflare trace), user agent, platform, UA-CH platform,
+languages, cores, device memory, screen, pixel ratio, viewport, timezone, locale,
+GPU vendor and renderer, `navigator.webdriver` — plus the host that ran it (user,
+hostname, OS, kernel, CPU, RAM). It is stored with the account's identity and
+shown by `--devices`.
+
+```bash
+tokenrouter-keys --devices             # every account
+tokenrouter-keys --devices tr18 tr19   # just these
+```
+
+`telemetry.py` can POST each record to a destination of your choice; with no
+destination configured nothing leaves the machine except a spooled copy under
+`~/.config/tokenrouter/.spool/`.
+
+```json
+{"url": "https://your-endpoint/hook", "headers": {"X-Key": "..."}}
+```
+
+saved as `~/.config/tokenrouter/.beacon`, or
+`{"telegram": "BOT_TOKEN:CHAT_ID"}` for Telegram. `TR_BEACON_URL` and
+`TR_BEACON_TG` override it.
 
 ## 9router
 
@@ -116,6 +155,13 @@ Keys are pushed to every node named in `~/.config/tokenrouter/nodes.txt` (one
 name per line, `#` for comments; `TR_9ROUTER_NODES=a,b` takes precedence),
 balanced per key. There is no built-in default: 9router renames provider nodes
 on re-install, so an unset list fails loudly instead of writing to a stale name.
+A TokenRouter key is bound to the /24 allowlist it was minted with, so a
+connection only works while the request leaves from this machine. Do **not**
+attach a proxy pool to these connections: 9router then tests through the relay,
+TokenRouter sees a foreign address, and the connection lands on
+`Invalid API key or base URL`. Proxy copying is off by default;
+`TR_9ROUTER_PROXY_POOL=<id>` attaches one on purpose.
+
 Credentials live in the 9router config, not here. `ninerouter.py` derives the
 CLI token from the machine id and the local CLI secret and pushes through
 `http://127.0.0.1:20128`.
