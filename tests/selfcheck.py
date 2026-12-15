@@ -169,6 +169,19 @@ def check_inboxes():
     inboxes.message_text = lambda b, mid: "no digits here"
     assert inboxes.latest_code(box) is None
 
+    # mail.tm returns a body as a string or as a list of chunks; the code can
+    # span two of them, so the chunks have to be joined, not str()'d.
+    assert inboxes._as_text(["code 48", "2913 here"]) == "code 48\n2913 here"
+    assert inboxes._as_text(None) == ""
+    assert inboxes._as_text("plain") == "plain"
+
+    # A sender that is not "tokenrouter" (the mailer is the palebluedot
+    # backend) must not make an arrived mail look like an empty inbox.
+    inboxes.messages = lambda b: [{"id": "m2", "subject": "Your code is 551122",
+                                   "from": "no-reply@palebluedot.ai", "date": ""}]
+    inboxes.message_text = lambda b, mid: "Your code is 551122"
+    assert inboxes.latest_code(box) == "551122"
+
     def broken(b, mid):
         raise inboxes.MailError("500 body fetch failed")
 

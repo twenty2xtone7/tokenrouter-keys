@@ -59,6 +59,24 @@ def latest_code(local, since=None):
         return None
 
 
+def inbox_note(local):
+    """One line about what the mailbox actually holds.
+
+    A code that never arrives and a code the extractor cannot see look the
+    same from the CLI; this makes the next failure say which it was.
+    """
+    box = inboxes.Mailbox.from_env() or inboxes.Mailbox("maildrop", f"{local}@maildrop.cc")
+    try:
+        msgs = inboxes.messages(box)
+    except Exception as exc:
+        return f"inbox unreadable ({type(exc).__name__}: {exc})"
+    if not msgs:
+        return "inbox empty (nothing was delivered)"
+    return "inbox: " + " | ".join(
+        f"{str(m.get('from', '?'))[:40]} :: {str(m.get('subject', ''))[:50]}"
+        for m in msgs[-2:])
+
+
 OPEN_TRIGGER = """
 ((want) => {
   const els = [...document.querySelectorAll('a,button,span,div')]
@@ -681,11 +699,15 @@ async def signup(page, email, password, deadline):
 
     code = None
     throttled = ""
+    noted = False
     while time.time() < deadline and not code:
         await asyncio.sleep(2)
         code = latest_code(local)
         if code:
             break
+        if not noted and time.time() - start > 45:
+            noted = True
+            log(inbox_note(local))
         # Touching the button while Turnstile is still solving resets it.
         if await token_len(page) <= 40:
             st = await turnstile_state(page)
@@ -946,7 +968,7 @@ async def main():
             raise
         print(tok, flush=True)
         return
-    raise last
+    raise last or RuntimeError("signup failed on both attempts")
 
 
 if __name__ == "__main__":

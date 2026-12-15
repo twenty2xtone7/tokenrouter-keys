@@ -176,6 +176,17 @@ def messages(box):
     return _maildrop_messages(box) if box.provider == "maildrop" else _mailtm_messages(box)
 
 
+def _as_text(value):
+    """mail.tm returns bodies as a string or a list of chunks.
+
+    str(list) would put a quote and a comma between chunks, which shreds a code
+    that spans two of them; joining is the only safe reading.
+    """
+    if isinstance(value, list):
+        return "\n".join(str(v) for v in value)
+    return str(value or "")
+
+
 def message_text(box, mid):
     if box.provider == "maildrop":
         query = ("query($m:String!,$id:String!)"
@@ -186,7 +197,8 @@ def message_text(box, mid):
             return str(msg)
         return f"{msg.get('subject', '')} {msg.get('data', '')}"
     _, body = _http(f"{MAILTM}/messages/{mid}", token=box.token)
-    return " ".join(str(body.get(k, "")) for k in ("subject", "text", "intro"))
+    # html carries the code when the mail has no text part at all.
+    return "\n".join(_as_text(body.get(k)) for k in ("subject", "intro", "text", "html"))
 
 
 def _tokenrouter(msg):
@@ -205,6 +217,11 @@ def latest_code(box, since=None):
     except MailError:
         return None
     hits = [m for m in msgs if _tokenrouter(m)]
+    if not hits:
+        # A box minted seconds ago holds only this flow's mail. The sender
+        # filter is a preference, not a gate: TokenRouter's mailer is the
+        # palebluedot backend, so "no sender match" must not read as "no mail".
+        hits = msgs[-3:]
     for msg in reversed(hits):
         # Both providers carry the code in the body. Maildrop used to be read
         # from the subject alone, so a body-only code looked like no mail.
