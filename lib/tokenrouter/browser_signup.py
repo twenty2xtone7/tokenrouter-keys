@@ -42,6 +42,17 @@ def log(*a):
     print("[signup]", *a, file=sys.stderr, flush=True)
 
 
+def brief(exc, limit=200):
+    """First non-empty line of an exception, or its repr when it has none.
+
+    `str(exc).splitlines()[0]` is empty for a message that starts with a
+    newline, which is the style of the CDP transport errors — that is how a
+    killed helper ended with "SIGNUP_ERROR:" and no reason after it.
+    """
+    line = next((l.strip() for l in str(exc).splitlines() if l.strip()), "")
+    return (line or repr(exc))[:limit]
+
+
 def latest_code(local, since=None):
     """The verification code from whichever mailbox this run is using.
 
@@ -57,6 +68,24 @@ def latest_code(local, since=None):
     except Exception as e:
         log(f"mail error: {e}")
         return None
+
+
+def inbox_note(local):
+    """One line about what the mailbox actually holds.
+
+    A code that never arrives and a code the extractor cannot see look the
+    same from the CLI; this makes the next failure say which it was.
+    """
+    box = inboxes.Mailbox.from_env() or inboxes.Mailbox("maildrop", f"{local}@maildrop.cc")
+    try:
+        msgs = inboxes.messages(box)
+    except Exception as exc:
+        return f"inbox unreadable ({type(exc).__name__}: {exc})"
+    if not msgs:
+        return "inbox empty (nothing was delivered)"
+    return "inbox: " + " | ".join(
+        f"{str(m.get('from', '?'))[:40]} :: {str(m.get('subject', ''))[:50]}"
+        for m in msgs[-2:])
 
 
 OPEN_TRIGGER = """
@@ -681,11 +710,15 @@ async def signup(page, email, password, deadline):
 
     code = None
     throttled = ""
+    noted = False
     while time.time() < deadline and not code:
         await asyncio.sleep(2)
         code = latest_code(local)
         if code:
             break
+        if not noted and time.time() - start > 45:
+            noted = True
+            log(inbox_note(local))
         # Touching the button while Turnstile is still solving resets it.
         if await token_len(page) <= 40:
             st = await turnstile_state(page)
@@ -918,7 +951,7 @@ async def main():
             tok = await attempt(mode, email, password, timeout, profile)
         except Exception as exc:
             last = exc
-            msg = str(exc).splitlines()[0][:200] if str(exc).strip() else repr(exc)
+            msg = brief(exc)
             log(f"attempt {k} failed: {msg}")
             shutil.rmtree(profile, ignore_errors=True)
             lower = msg.lower()
@@ -939,14 +972,14 @@ async def main():
                     print(tok, flush=True)
                     return
                 except Exception as exc2:
-                    log(f"login recovery failed: {str(exc2).splitlines()[0][:160] or repr(exc2)}")
+                    log(f"login recovery failed: {brief(exc2, 160)}")
             if k == 1 and retryable:
                 await asyncio.sleep(3)
                 continue
             raise
         print(tok, flush=True)
         return
-    raise last
+    raise last or RuntimeError("signup failed on both attempts")
 
 
 if __name__ == "__main__":
@@ -955,5 +988,5 @@ if __name__ == "__main__":
     except Exception as exc:
         # repr() when str() is empty: TimeoutError and the CDP transport errors
         # stringify to "", which is how this printed "SIGNUP_ERROR:" alone.
-        log("SIGNUP_ERROR:", str(exc).splitlines()[0][:300] if str(exc).strip() else repr(exc))
+        log("SIGNUP_ERROR:", brief(exc, 300))
         sys.exit(1)

@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from importlib.machinery import SourceFileLoader
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,6 +36,9 @@ import inboxes  # noqa: E402
 import ninerouter  # noqa: E402
 import paths  # noqa: E402
 import rotator  # noqa: E402
+
+# check_inboxes() replaces these with lambdas; later checks need the real ones.
+REAL_MESSAGES, REAL_TEXT = inboxes.messages, inboxes.message_text
 
 TMP = tempfile.mkdtemp(prefix="tr-selfcheck-")
 
@@ -169,6 +173,19 @@ def check_inboxes():
     inboxes.message_text = lambda b, mid: "no digits here"
     assert inboxes.latest_code(box) is None
 
+    # mail.tm returns a body as a string or as a list of chunks; the code can
+    # span two of them, so the chunks have to be joined, not str()'d.
+    assert inboxes._as_text(["code 48", "2913 here"]) == "code 48\n2913 here"
+    assert inboxes._as_text(None) == ""
+    assert inboxes._as_text("plain") == "plain"
+
+    # A sender that is not "tokenrouter" (the mailer is the palebluedot
+    # backend) must not make an arrived mail look like an empty inbox.
+    inboxes.messages = lambda b: [{"id": "m2", "subject": "Your code is 551122",
+                                   "from": "no-reply@palebluedot.ai", "date": ""}]
+    inboxes.message_text = lambda b, mid: "Your code is 551122"
+    assert inboxes.latest_code(box) == "551122"
+
     def broken(b, mid):
         raise inboxes.MailError("500 body fetch failed")
 
@@ -189,10 +206,73 @@ def check_ninerouter():
     assert ninerouter._load_nodes() == (), "a missing nodes.txt must be empty"
 
 
+def check_imap():
+    import email as stdlib_email
+
+    inboxes.messages, inboxes.message_text = REAL_MESSAGES, REAL_TEXT
+
+    raw = (b"Subject: =?utf-8?q?Verify_your_email?=\r\n"
+           b"From: TokenRouter <no-reply@palebluedot.ai>\r\n"
+           b"MIME-Version: 1.0\r\n"
+           b'Content-Type: multipart/alternative; boundary="b"\r\n\r\n'
+           b"--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+           b"Your code is 739201\r\n--b--\r\n")
+    msg = stdlib_email.message_from_bytes(raw)
+    assert inboxes._header(msg, "Subject") == "Verify your email", inboxes._header(msg, "Subject")
+    assert "739201" in inboxes._imap_body(msg)
+
+    box = inboxes.Mailbox("imap", "someone@gmail.com", "app-password")
+    inboxes._imap_cache.update(at=time.time(), msgs=[
+        {"id": "7", "subject": "Verify your email", "from": "no-reply@palebluedot.ai",
+         "date": "", "text": "Your code is 739201"}])
+    assert inboxes.latest_code(box) == "739201"
+
+    # One inbox, one address per label.
+    assert inboxes.alias(box, "TR 9").address == "someone+tr9@gmail.com"
+    tagged = inboxes.Mailbox("imap", "someone+old@gmail.com", "pw")
+    assert inboxes.alias(tagged, "tr2").address == "someone+tr2@gmail.com"
+    os.environ["TR_MAIL_ALIAS"] = "0"
+    assert inboxes.alias(box, "tr9").address == "someone@gmail.com"
+    os.environ.pop("TR_MAIL_ALIAS")
+
+    # The alias's own mail wins over an unrelated 6-digit code in the same box.
+    own = inboxes.alias(box, "tr9")
+    inboxes._imap_cache.update(at=time.time(), msgs=[
+        {"id": "9", "subject": "Your code 111111", "from": "news@example.org",
+         "to": "someone+other@gmail.com", "date": "", "text": "111111"},
+        {"id": "8", "subject": "Code", "from": "no-reply@palebluedot.ai",
+         "to": "someone+tr9@gmail.com", "date": "", "text": "222222"},
+    ])
+    assert inboxes.latest_code(own) == "222222"
+
+
+def check_mail_env():
+    # The app password comes from a 0600 file when it is not exported.
+    path = os.path.join(TMP, "mail.env")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("# mailbox\nTR_MAIL_PROVIDER=imap\nTR_MAIL_ADDR='someone@gmail.com'\n"
+                "TR_MAIL_PASS=abcd efgh ijkl mnop\n")
+    real_env = inboxes.MAIL_ENV
+    inboxes.MAIL_ENV = path
+    try:
+        for key in ("TR_MAIL_PROVIDER", "TR_MAIL_ADDR", "TR_MAIL_PASS"):
+            os.environ.pop(key, None)
+        box = inboxes.Mailbox.from_env()
+    finally:
+        inboxes.MAIL_ENV = real_env
+        for key in ("TR_MAIL_PROVIDER", "TR_MAIL_ADDR", "TR_MAIL_PASS"):
+            os.environ.pop(key, None)
+    assert box is not None and box.provider == "imap", box
+    assert box.address == "someone@gmail.com", box.address
+    assert box.password == "abcd efgh ijkl mnop", box.password
+
+
 def main():
     check_paths()
     check_rotator()
     check_inboxes()
+    check_imap()
+    check_mail_env()
     check_ninerouter()
     check_cli()
     print("ok")

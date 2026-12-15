@@ -1,5 +1,6 @@
 # credentials and learned state — config/router.env.example is copied here by README
 config/router.env
+mail.env
 *.tsv
 keys.txt
 allow.txt

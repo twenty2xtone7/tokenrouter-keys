@@ -60,11 +60,34 @@ Run `python3 tests/selfcheck.py` after touching the modules: it asserts the
 allowlist cap, the rotation state logic, the mail body extraction and the
 fingerprint refusal, with no network and no browser.
 
+## Mailbox
+
+The signup form drops mail to disposable domains — mail.tm's `euploading.com` is
+refused outright, and the click only registers as "Sent" on a domain it accepts.
+Three sources:
+
+| `TR_MAIL_PROVIDER` | what it needs |
+| --- | --- |
+| `mailtm` (default) | nothing; the form usually refuses the domain |
+| `maildrop` | nothing; same class of domain |
+| `imap` | `TR_MAIL_ADDR`, `TR_MAIL_PASS` (app password); optional `TR_MAIL_IMAP_HOST` (default `imap.gmail.com`), `TR_MAIL_IMAP_USER`, `TR_MAIL_IMAP_FOLDER` |
+
+An exported `TR_MAIL_ADDR` is used as-is instead of minting a new address:
+
+```bash
+TR_MAIL_PROVIDER=imap TR_MAIL_ADDR=you@gmail.com TR_MAIL_PASS='app password' \
+  tokenrouter-keys -v tr1
+```
+
+The IMAP reader searches the last day, fetches the newest few messages once
+every 10 s, and matches the code in the body (chunked bodies and HTML parts
+included).
+
 ## Identity burn
 
 Every account gets:
 
-- a mailbox from `TR_MAIL_PROVIDER` (`mailtm` by default, `maildrop` fallback)
+- a mailbox from `TR_MAIL_PROVIDER` (see above)
 - a fresh Chrome profile under `~/.config/tokenrouter/profiles/`
 - a generated fingerprint (window size, language) stored at
   `~/.config/tokenrouter/identities/<mailbox>.json` and reused on later logins
