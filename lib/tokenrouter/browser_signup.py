@@ -18,11 +18,9 @@ import asyncio
 import json
 import os
 import random
-import re
 import shutil
 import sys
 import time
-import urllib.request
 
 EZS = os.path.join(os.path.expanduser("~"), ".local/lib/EzSolver")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,7 +35,6 @@ import identity  # noqa: E402  (per-account fingerprint, same dir)
 import inboxes  # noqa: E402  (mail provider abstraction)
 import nodriver as uc  # noqa: E402  (CDP input events for human typing)
 
-MAIL = "https://api.maildrop.cc/graphql"
 SITE = "https://www.tokenrouter.com/"
 
 
@@ -45,52 +42,21 @@ def log(*a):
     print("[signup]", *a, file=sys.stderr, flush=True)
 
 
-def maildrop(query, variables):
-    req = urllib.request.Request(
-        MAIL,
-        data=json.dumps({"query": query, "variables": variables}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=25) as r:
-        return json.loads(r.read().decode())
-
-
 def latest_code(local, since=None):
-    # The harvester creates the mailbox and exports it; when present that is
-    # the authoritative inbox. maildrop stays as the implicit fallback.
-    if os.environ.get("TR_MAIL_ADDR"):
-        try:
-            return inboxes.code_for_env(since)
-        except Exception as e:
-            log(f"mail error: {e}")
-            return None
+    """The verification code from whichever mailbox this run is using.
+
+    The harvester exports TR_MAIL_*; a standalone run with no mailbox falls
+    back to the implicit maildrop box named after the address. One extractor
+    (inboxes.latest_code) so the fallback cannot disagree with it about how a
+    code looks -- it used to be an 8-digit-only regex over a second copy of the
+    maildrop GraphQL client.
+    """
+    box = inboxes.Mailbox.from_env() or inboxes.Mailbox("maildrop", f"{local}@maildrop.cc")
     try:
-        res = maildrop(
-            "query($m:String!){inbox(mailbox:$m){id headerfrom subject date}}", {"m": local}
-        )
+        return inboxes.latest_code(box, since=since)
     except Exception as e:
         log(f"mail error: {e}")
         return None
-    msgs = (res.get("data") or {}).get("inbox") or []
-    hits = [m for m in msgs if "tokenrouter" in f"{m.get('headerfrom','')} {m.get('subject','')}".lower()]
-    if since:
-        hits = [m for m in hits if m.get("date", "") >= since]
-    hits.sort(key=lambda m: m.get("date", ""), reverse=True)
-    for m in hits[:3]:
-        try:
-            res = maildrop(
-                "query($m:String!,$i:String!){message(mailbox:$m,id:$i){subject data html}}",
-                {"m": local, "i": m["id"]},
-            )
-        except Exception:
-            continue
-        msg = (res.get("data") or {}).get("message") or {}
-        text = f"{msg.get('subject','')} {msg.get('data','')} {msg.get('html','')}"
-        found = re.findall(r"(?<!\d)(\d{8})(?!\d)", text)
-        if found:
-            return found[0]
-    return None
 
 
 OPEN_TRIGGER = """
@@ -868,10 +834,17 @@ async def login(page, email, password, deadline):
 
 
 async def attempt(mode, email, password, timeout, profile):
-    solver._start_xvfb_if_needed()
+    # Keep the handle. On a headless box the launcher starts one display per
+    # call and only its own __main__ stops it, so each retry leaked an Xvfb.
+    xvfb = solver._start_xvfb_if_needed()
     ident = identity.Identity.from_env()
-    browser = await solver.start_browser(profile, proxy=os.environ.get("TR_PROXY") or None,
-                                        extra_args=ident.chrome_args())
+    try:
+        browser = await solver.start_browser(profile, proxy=os.environ.get("TR_PROXY") or None,
+                                             extra_args=ident.chrome_args())
+    except Exception:
+        if xvfb:
+            xvfb.terminate()
+        raise
     try:
         # Blank first: the fingerprint has to be installed on the tab before
         # the site is asked for anything, not retro-fitted after it loads.
@@ -916,6 +889,8 @@ async def attempt(mode, email, password, timeout, profile):
             browser.stop()
         finally:
             shutil.rmtree(profile, ignore_errors=True)
+            if xvfb:
+                xvfb.terminate()
 
 
 async def main():

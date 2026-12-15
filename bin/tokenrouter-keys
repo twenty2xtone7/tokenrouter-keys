@@ -4,16 +4,16 @@
 Mints TokenRouter API keys and writes them to
 ~/.config/tokenrouter/keys.txt as `label|sk-...`, one per line.
 
-Account creation is fully automated: a maildrop.cc mailbox is created and the
+Account creation is fully automated: a disposable mailbox is created and the
 real TokenRouter signup page is driven in a normal Chrome (nodriver). The page's
 own Cloudflare Turnstile widget solves itself, the emailed code is read from
-maildrop, and the session token the site writes to localStorage is captured. No
-human, no --browser flag. Keys are then minted and verified over the API.
+that mailbox, and the session token the site writes to localStorage is captured.
+No human, no --browser flag. Keys are then minted and verified over the API.
 
 usage:
   tokenrouter-keys                        # one fresh account, one key
   tokenrouter-keys --accounts 10 --keys 3 # ten accounts, three keys each
-  tokenrouter-keys --add <label> --token T   # import an existing session
+  tokenrouter-keys --add <label>          # import a session (token on stdin)
   tokenrouter-keys [--keys N] [--no-verify] [label ...]
 
 Every created key is printed to stdout as `label|sk-...`; progress goes to
@@ -34,7 +34,6 @@ import os
 import random
 import re
 import secrets
-import shutil
 import string
 import subprocess
 import sys
@@ -49,26 +48,37 @@ except Exception:  # optional: TLS-shaping is a nicety, not a dependency
     _curl_cffi = None
 
 HOME = os.path.expanduser("~")
-CFG = os.path.join(HOME, ".config/tokenrouter")
-ACC = os.path.join(CFG, "accounts.tsv")
-KEYS = os.path.join(CFG, "keys.txt")
-
-GH = "https://api-backend.palebluedot.ai/graphql"
-MAIL = "https://api.maildrop.cc/graphql"
-TR = "https://tokenrouter-backend-api.tokenrouter.com/backend-api"
-MODELS = "https://api.tokenrouter.com/v1/models"
-
 BROWSER_SIGNUP = os.path.join(HOME, ".local/lib/tokenrouter/browser_signup.py")
 EZ_PY = os.path.join(HOME, ".local/lib/EzSolver/.venv/bin/python")
 
-sys.path.insert(0, os.path.dirname(BROWSER_SIGNUP))
+# A checkout wins over the deployed tree, so running ./bin/tokenrouter-keys
+# always exercises the modules beside it; the deployed copy is the only option
+# for the installed CLI, whose __file__ is ~/.local/bin/.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [p for p in (os.path.join(_HERE, os.pardir, "lib", "tokenrouter"),
+                            os.path.dirname(BROWSER_SIGNUP))
+                if os.path.isdir(p)]
+
 import ninerouter as nr9  # noqa: E402  (local module next to browser_signup)
 import identity  # noqa: E402  (per-account fingerprint)
 import inboxes  # noqa: E402  (mail provider abstraction)
+import paths  # noqa: E402  (shared paths, UA, subnet math)
 import rotator as rt  # noqa: E402  (egress rotation)
 
+CFG = paths.CFG
+ACC = os.path.join(CFG, "accounts.tsv")
+KEYS = os.path.join(CFG, "keys.txt")
+ALLOW_FILE = paths.ALLOW
+PROXIES = paths.PROXIES
+
+GH = "https://api-backend.palebluedot.ai/graphql"
+TR = "https://tokenrouter-backend-api.tokenrouter.com/backend-api"
+MODELS = "https://api.tokenrouter.com/v1/models"
+
 UA = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.6 Safari/537.36",
+    # Same engine the signup browser runs, not a version picked once and
+    # forgotten: see paths.user_agent().
+    "User-Agent": paths.user_agent(),
     "Origin": "https://www.tokenrouter.com",
     "Referer": "https://www.tokenrouter.com/",
 }
@@ -142,33 +152,36 @@ def _public_ips(rounds=4):
 
 
 def observe_networks():
-    """Allowlist covering every /24 this machine has been seen egressing from.
+    """Allowlist covering the /24s this machine has recently egressed from.
 
     TokenRouter only allows never-expiring keys together with an IPv4 allowlist
     of /24 or narrower, and this connection's public IP moves between networks.
-    Known /24s accumulate in allow.txt so the list survives restarts and grows
-    instead of being replaced on every run.
+    The list is capped (TR_ALLOW_MAX, default 8, newest kept): it is sent to the
+    site on every create and refresh, a shared carrier /24 lets strangers use
+    the key, and nothing else ever pruned it.
     """
+    limit = max(1, int(os.environ.get("TR_ALLOW_MAX", "8") or 8))
     known = []
     try:
         with open(ALLOW_FILE, encoding="utf-8") as f:
             for line in f:
                 cidr = line.split("#")[0].strip()
-                if cidr and cidr not in known:
+                if paths.valid_cidr(cidr) and cidr not in known:
                     known.append(cidr)
     except OSError:
         pass
     added = []
     for ip in _public_ips():
-        cidr = ".".join(ip.split(".")[:3]) + ".0/24"
+        cidr = paths.subnet(ip)
         if cidr not in known:
             known.append(cidr)
             added.append(cidr)
+    known = known[-limit:]
+    ensure_cfg()
+    with open_private(ALLOW_FILE) as f:
+        for cidr in known:
+            f.write(cidr + "\n")
     if added:
-        ensure_cfg()
-        with open_private(ALLOW_FILE) as f:
-            for cidr in known:
-                f.write(cidr + "\n")
         detail(f"allowlist learned {', '.join(added)}")
     return ",".join(known)
 
@@ -260,25 +273,6 @@ def gql(query, variables):
 # browser helper (real Chrome via nodriver)
 # --------------------------------------------------------------------------
 
-def _chrome_bin():
-    explicit = os.environ.get("CHROME_PATH") or os.environ.get("CHROME_BIN")
-    if explicit and os.path.exists(explicit):
-        return explicit
-    base = os.path.join(HOME, ".cache/ms-playwright")
-    if os.path.isdir(base):
-        for b in sorted((d for d in os.listdir(base) if re.match(r"^chromium-\d+$", d)),
-                        key=lambda d: int(d.split("-")[1]), reverse=True):
-            for sub in ("chrome-linux64", "chrome-linux"):
-                p = os.path.join(base, b, sub, "chrome")
-                if os.path.exists(p):
-                    return p
-    for p in ("/usr/bin/google-chrome-stable", "/usr/bin/google-chrome",
-              "/usr/bin/chromium", "/usr/bin/chromium-browser"):
-        if os.path.exists(p):
-            return p
-    return None
-
-
 def run_browser(mode, email, password, timeout=360):
     """Drive the real signup/login page and return the session token it stores.
 
@@ -290,7 +284,7 @@ def run_browser(mode, email, password, timeout=360):
     if mode == "login":
         cmd.insert(2, "--login")
     env = dict(os.environ)
-    chrome = _chrome_bin()
+    chrome = paths.chrome_bin()
     if chrome:
         env.setdefault("CHROME_PATH", chrome)
     detail(f"  browser {mode} for {email}")
@@ -311,66 +305,6 @@ def run_browser(mode, email, password, timeout=360):
         raise Fail(f"browser {mode} failed: {' / '.join(tail)[:300]}")
     detail("  session token captured")
     return tok
-
-
-# --------------------------------------------------------------------------
-# maildrop
-# --------------------------------------------------------------------------
-
-def maildrop(query, variables):
-    last = None
-    for _ in range(3):
-        try:
-            st, res = http_json(MAIL, {"query": query, "variables": variables}, timeout=25)
-            if isinstance(res, dict):
-                return res
-            last = res
-        except Exception as e:
-            last = e
-        time.sleep(2)
-    raise Fail(f"maildrop: {last}")
-
-
-def inbox(local):
-    res = maildrop("query($m:String!){inbox(mailbox:$m){id headerfrom subject date}}", {"m": local})
-    return (res.get("data") or {}).get("inbox") or []
-
-
-def message_text(local, mid):
-    res = maildrop(
-        "query($m:String!,$i:String!){message(mailbox:$m,id:$i){subject data html}}",
-        {"m": local, "i": mid},
-    )
-    m = (res.get("data") or {}).get("message") or {}
-    return f"{m.get('subject') or ''} {m.get('data') or ''} {m.get('html') or ''}"
-
-
-def poll_code(local, since=None, timeout=240):
-    deadline = time.time() + timeout
-    last_note = 0.0
-    while time.time() < deadline:
-        try:
-            msgs = inbox(local)
-        except Fail as e:
-            log(f"  mail retry: {e}")
-            time.sleep(4)
-            continue
-        cands = [m for m in msgs if "tokenrouter" in (m.get("headerfrom", "") + m.get("subject", "")).lower()]
-        if since:
-            cands = [m for m in cands if m.get("date", "") >= since]
-        cands.sort(key=lambda m: m.get("date", ""), reverse=True)
-        if cands:
-            m = cands[0]
-            text = message_text(local, m["id"])
-            codes = re.findall(r"(?<!\d)(\d{8})(?!\d)", text)
-            if codes:
-                log(f"  code from {m['date']}")
-                return codes[0]
-        if time.time() - last_note > 20:
-            last_note = time.time()
-            log(f"  waiting for mail ({int(deadline - time.time())}s left)")
-        time.sleep(4)
-    raise Fail("verification email did not arrive")
 
 
 # --------------------------------------------------------------------------
@@ -397,9 +331,8 @@ def parse_token(raw):
     return tok, payload
 
 
-def read_token(arg=None):
-    if arg:
-        return arg
+def read_token():
+    """The session token's only channel: argv shows up in ps and in history."""
     if sys.stdin.isatty():
         return getpass.getpass("pbd token (localStorage.token): ")
     return sys.stdin.read()
@@ -472,6 +405,10 @@ def console(method, path, pbd_token, profile_id, cookie, payload=None):
 
 
 def create_key(pbd_token, profile_id, cookie, name, allow_ips=""):
+    # Bounded before it is embedded in the payload: an unbounded allowlist was
+    # one more way for a shape the backend does not expect to reach the API.
+    if len(allow_ips or "") > 512:
+        raise Fail(f"allowlist is {len(allow_ips)} chars; prune {ALLOW_FILE}")
     payload = {
         "name": name,
         "remain_quota": 0,
@@ -655,25 +592,6 @@ def pace_gap():
     return random.uniform(45, 120)
 
 
-PROXIES = os.path.join(CFG, "proxies.txt")
-
-
-def _mask_proxy(proxy):
-    return re.sub(r"//[^@/]+@", "//***@", proxy)
-
-
-def proxy_pool():
-    """Optional signup routes: one proxy URL per line, blanks/# ignored."""
-    if not os.path.exists(PROXIES):
-        return []
-    pool = []
-    for raw in open(PROXIES, encoding="utf-8"):
-        line = raw.strip()
-        if line and not line.startswith("#"):
-            pool.append(line)
-    return pool
-
-
 def usable_proxy():
     """Pick a live proxy and report its egress; None keeps the local link.
 
@@ -681,7 +599,7 @@ def usable_proxy():
     network than the previous account, so the site cannot cluster identities
     by IP. If no proxies.txt exists this is a no-op.
     """
-    pool = proxy_pool()
+    pool = paths.proxy_pool()
     random.shuffle(pool)
     for proxy in pool[:5]:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler(
@@ -690,7 +608,7 @@ def usable_proxy():
             with opener.open("https://api.ipify.org", timeout=12) as r:
                 ip = r.read().decode().strip()
         except Exception:
-            detail(f"  proxy {_mask_proxy(proxy)} unreachable")
+            detail(f"  proxy {paths.mask(proxy)} unreachable")
             continue
         if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
             return proxy, ip
@@ -715,10 +633,13 @@ def activate_identity(key=None, fresh=False):
     if path and os.path.isfile(path):
         try:
             ident = identity.Identity(json.load(open(path, encoding="utf-8")))
-            os.environ["TR_IDENTITY"] = ident.to_env()
-            return ident
-        except Exception:
-            pass
+        except Exception as exc:
+            raise Fail(f"[{key}] stored fingerprint {path} is unreadable "
+                       f"({type(exc).__name__}: {exc}); refusing to log in as a "
+                       f"different machine -- move it aside to start that "
+                       f"account over")
+        os.environ["TR_IDENTITY"] = ident.to_env()
+        return ident
     ident = identity.generate()
     os.environ["TR_IDENTITY"] = ident.to_env()
     if path:
@@ -729,7 +650,7 @@ def activate_identity(key=None, fresh=False):
 
 
 def create_account(accs, label):
-    """Register a fresh maildrop account end to end, no human in the loop.
+    """Register a fresh disposable-mailbox account end to end, no human involved.
 
     TokenRouter's mailer sometimes queues verification codes for 10+ minutes
     and flushes them in a batch. Abandoning the mailbox on the first timeout
@@ -756,7 +677,7 @@ def create_account(accs, label):
         proxy, egress = usable_proxy()
         if proxy:
             os.environ["TR_PROXY"] = proxy
-            log(f"[{label}] signup route {egress} ({_mask_proxy(proxy)})")
+            log(f"[{label}] signup route {egress} ({paths.mask(proxy)})")
     try:
         last = None
         for attempt in (1, 2):
@@ -817,7 +738,7 @@ def mint_keys(acc, count, verify=True, allow_ips=None):
         profile, cookie = pbd_exchange(token, user_id)
         pbd_token = token
 
-    allow = detect_allow() if allow_ips is None else allow_ips
+    allow = observe_networks() if allow_ips is None else allow_ips
     if allow:
         detail(f"[{acc['label']}] keys never expire (IP allowlist {allow})")
     else:
@@ -997,9 +918,10 @@ def main():
     ap = argparse.ArgumentParser(
         prog="tokenrouter-keys",
         description="Harvest TokenRouter API keys into 9router.",
-        epilog="Keys never expire and carry an allowlist covering every /24 this "
-               "machine has egressed from (learned per run, see allow.txt); each "
-               "run also rewrites older keys to match. New keys are added to "
+        epilog="Keys never expire and carry an allowlist of the most recent /24s "
+               "this machine has egressed from (learned per run, capped by "
+               "TR_ALLOW_MAX, see allow.txt); each run also rewrites older keys "
+               "to match. New keys are added to "
                "9router automatically, balanced across the nodes named in "
                "~/.config/tokenrouter/nodes.txt (TR_9ROUTER_NODES overrides). "
                "Accounts are paced 45-120 s apart (TR_PACE=0 "
@@ -1012,8 +934,9 @@ def main():
     ap.add_argument("--accounts", type=int, default=1, help="new accounts to create when no labels are given")
     ap.add_argument("--keys", type=int, default=1, help="keys per account")
     ap.add_argument("--no-verify", action="store_true", help="skip the model-list check")
-    ap.add_argument("--add", metavar="LABEL", help="import a browser session token under this label")
-    ap.add_argument("--token", help="pbd token for --add (default: stdin or prompt)")
+    ap.add_argument("--add", metavar="LABEL",
+                    help="import a browser session token under this label "
+                         "(token: stdin or prompt, never argv)")
     ap.add_argument("--email", help="account email for --add (default: from the token)")
     ap.add_argument("--password", help="account password for --add (optional; only used to re-login later)")
     ap.add_argument("--no-mint", action="store_true", help="store the token but create no keys")
@@ -1116,7 +1039,7 @@ def main():
         label = args.add
         try:
             reused = label in accs
-            acc = add_account(accs, label, read_token(args.token), args.email or "", args.password or "")
+            acc = add_account(accs, label, read_token(), args.email or "", args.password or "")
             if args.no_mint:
                 log(f"[{label}] {acc['email']} stored, no keys requested")
                 return 0
@@ -1168,7 +1091,7 @@ def main():
                 detail(f"[{label}] egress unchanged ({res['after'] or 'unknown'}); "
                        f"IP cap still applies")
         ip = (_public_ips(rounds=1) or [""])[0]
-        routed = bool(os.environ.get("TR_PROXY")) or bool(proxy_pool())
+        routed = bool(os.environ.get("TR_PROXY")) or bool(paths.proxy_pool())
         if ip and not routed and not rotated:
             made = ip_counts.get(ip, 0)
             if made >= ip_max:

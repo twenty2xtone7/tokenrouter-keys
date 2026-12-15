@@ -20,7 +20,8 @@ import sqlite3
 import urllib.error
 import urllib.request
 
-NODES_FILE = os.path.expanduser("~/.config/tokenrouter/nodes.txt")
+from paths import NODES_FILE
+
 CONF = os.path.expanduser("~/.9router")
 DB = os.path.join(CONF, "db/data.sqlite")
 BASE = "http://127.0.0.1:20128"

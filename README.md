@@ -17,15 +17,18 @@ lib/tokenrouter/identity.py         per-account browser fingerprint
 lib/tokenrouter/inboxes.py          disposable mailbox providers
 lib/tokenrouter/rotator.py          egress rotation + allowlist learning
 lib/tokenrouter/ninerouter.py       9router API client (push + dedupe)
+lib/tokenrouter/paths.py            shared paths, proxy pool, user agent
 lib/ezsolver/solver.py              browser launcher (MIT, ismoiloff/EzSolver)
 config/router.env.example           CPE re-dial credentials template
+tests/selfcheck.py                  offline assertions, no network
 ```
 
 ## Requirements
 
 - Linux with Python 3.10+
 - Google Chrome or a Playwright Chromium build (`CHROME_PATH` if not on PATH)
-- `nodriver`, `curl_cffi`
+- `nodriver`, `curl_cffi` (`requirements.txt`, pinned: the impersonate token
+  names move between releases)
 - X11 or Xvfb (the launcher starts Xvfb when `DISPLAY` is unset)
 
 ## Install
@@ -45,11 +48,17 @@ and `curl_cffi`.
 tokenrouter-keys                      # one account, one key, pushed
 tokenrouter-keys --accounts 5         # five accounts
 tokenrouter-keys --refresh            # re-mint for existing accounts
+tokenrouter-keys --add tr7 < token    # import a session (token on stdin/prompt)
 tokenrouter-keys -v                   # verbose
 ```
 
 Keys are written to `~/.config/tokenrouter/keys.txt` as `label|sk-...` and
-printed on stdout. Progress goes to stderr.
+printed on stdout. Progress goes to stderr. The session token for `--add` is
+never taken from argv — it shows up in `ps` and in shell history.
+
+Run `python3 tests/selfcheck.py` after touching the modules: it asserts the
+allowlist cap, the rotation state logic, the mail body extraction and the
+fingerprint refusal, with no network and no browser.
 
 ## Identity burn
 
@@ -86,7 +95,9 @@ Strategies:
 
 A rotation only counts if the public IPv4 actually changed. Every new /24 is
 appended to `~/.config/tokenrouter/allow.txt`, which keeps minted keys from
-expiring.
+expiring; the list is capped at the newest `TR_ALLOW_MAX` networks (default 8)
+and rewritten each run, because it is sent to the site with every key and a
+stale entry is a network that can use the key.
 
 ## Signup quirks handled
 
@@ -111,5 +122,5 @@ CLI token from the machine id and the local CLI secret and pushes through
 
 ## License
 
-MIT for the glue; `lib/ezsolver` is MIT by ismoiloff and carries its own
-LICENSE.
+MIT for the glue (see `LICENSE`); `lib/ezsolver` is MIT by ismoiloff and
+carries its own LICENSE.
