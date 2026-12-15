@@ -1,0 +1,1195 @@
+#!/usr/bin/env python3
+"""TokenRouter key harvester.
+
+Mints TokenRouter API keys and writes them to
+~/.config/tokenrouter/keys.txt as `label|sk-...`, one per line.
+
+Account creation is fully automated: a maildrop.cc mailbox is created and the
+real TokenRouter signup page is driven in a normal Chrome (nodriver). The page's
+own Cloudflare Turnstile widget solves itself, the emailed code is read from
+maildrop, and the session token the site writes to localStorage is captured. No
+human, no --browser flag. Keys are then minted and verified over the API.
+
+usage:
+  tokenrouter-keys                        # one fresh account, one key
+  tokenrouter-keys --accounts 10 --keys 3 # ten accounts, three keys each
+  tokenrouter-keys --add <label> --token T   # import an existing session
+  tokenrouter-keys [--keys N] [--no-verify] [label ...]
+
+Every created key is printed to stdout as `label|sk-...`; progress goes to
+stderr.
+
+Each account is burned from the ground up: a fresh mailbox, a fresh Chrome
+profile, a fresh browser fingerprint (UA, platform, locale, timezone, screen,
+GPU), and — when a rotation route exists — a fresh egress address. Rotation
+happens before the mailbox is minted, so the site never sees two accounts from
+one network. Configure routes in ~/.config/tokenrouter/proxies.txt (one URL per
+line) or router.env (CPE re-dial); `rotator.py --status` shows what is live.
+"""
+import argparse
+import base64
+import getpass
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import string
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+try:
+    from curl_cffi import requests as _curl_cffi
+except Exception:  # optional: TLS-shaping is a nicety, not a dependency
+    _curl_cffi = None
+
+HOME = os.path.expanduser("~")
+CFG = os.path.join(HOME, ".config/tokenrouter")
+ACC = os.path.join(CFG, "accounts.tsv")
+KEYS = os.path.join(CFG, "keys.txt")
+
+GH = "https://api-backend.palebluedot.ai/graphql"
+MAIL = "https://api.maildrop.cc/graphql"
+TR = "https://tokenrouter-backend-api.tokenrouter.com/backend-api"
+MODELS = "https://api.tokenrouter.com/v1/models"
+
+BROWSER_SIGNUP = os.path.join(HOME, ".local/lib/tokenrouter/browser_signup.py")
+EZ_PY = os.path.join(HOME, ".local/lib/EzSolver/.venv/bin/python")
+
+sys.path.insert(0, os.path.dirname(BROWSER_SIGNUP))
+import ninerouter as nr9  # noqa: E402  (local module next to browser_signup)
+import identity  # noqa: E402  (per-account fingerprint)
+import inboxes  # noqa: E402  (mail provider abstraction)
+import rotator as rt  # noqa: E402  (egress rotation)
+
+UA = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.6 Safari/537.36",
+    "Origin": "https://www.tokenrouter.com",
+    "Referer": "https://www.tokenrouter.com/",
+}
+
+DETECTED_ALLOW = None
+VERBOSE = False
+USE_9ROUTER = True
+
+
+ALLOW_FILE = os.path.join(CFG, "allow.txt")
+THROTTLE_FILE = os.path.join(CFG, "throttle.txt")
+
+
+def record_throttle():
+    """Remember which IP the site flagged, so the next run can warn."""
+    try:
+        ip = (_public_ips(rounds=1) or [""])[0]
+        with open(THROTTLE_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{ip}\t{int(time.time())}\n")
+    except Exception:
+        pass
+
+
+def warn_throttle():
+    """Flag a repeat run from an IP the site just throttled."""
+    try:
+        ip, ts = open(THROTTLE_FILE, encoding="utf-8").read().strip().split("\t")
+        age = int(time.time()) - int(ts)
+        if age > 3600 or (_public_ips(rounds=1) or [""])[0] != ip:
+            return
+        log(f"note: {ip} was throttled {age // 60} min ago; rotate the IP or wait")
+    except Exception:
+        pass
+
+
+def _public_ips(rounds=4):
+    """Sample the public address a few times; this link's egress flaps."""
+    seen = []
+    urls = ("https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com")
+    for i in range(rounds):
+        url = urls[i % len(urls)]
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5.0"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                ip = r.read().decode().strip()
+        except Exception:
+            continue
+        if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip) and ip not in seen:
+            seen.append(ip)
+    return seen
+
+
+def observe_networks():
+    """Allowlist covering every /24 this machine has been seen egressing from.
+
+    TokenRouter only allows never-expiring keys together with an IPv4 allowlist
+    of /24 or narrower, and this connection's public IP moves between networks.
+    Known /24s accumulate in allow.txt so the list survives restarts and grows
+    instead of being replaced on every run.
+    """
+    known = []
+    try:
+        with open(ALLOW_FILE, encoding="utf-8") as f:
+            for line in f:
+                cidr = line.split("#")[0].strip()
+                if cidr and cidr not in known:
+                    known.append(cidr)
+    except OSError:
+        pass
+    added = []
+    for ip in _public_ips():
+        cidr = ".".join(ip.split(".")[:3]) + ".0/24"
+        if cidr not in known:
+            known.append(cidr)
+            added.append(cidr)
+    if added:
+        os.makedirs(CFG, exist_ok=True)
+        with open(ALLOW_FILE, "w", encoding="utf-8") as f:
+            for cidr in known:
+                f.write(cidr + "\n")
+        detail(f"allowlist learned {', '.join(added)}")
+    return ",".join(known)
+
+
+LOGIN_Q = (
+    "mutation builderLogin($account:String,$password:String,$deviceId:String,$verificationCode:String,$loginMethod:LoginMethod)"
+    "{builderLogin(account:$account,password:$password,deviceId:$deviceId,verificationCode:$verificationCode,loginMethod:$loginMethod){result status data}}"
+)
+
+
+class Fail(Exception):
+    pass
+
+
+class SessionExpired(Fail):
+    pass
+
+
+def turnstile_gated(msg):
+    m = str(msg).lower()
+    return any(k in m for k in ("turnstile", "captcha", "security check", "challenge"))
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def detail(*a):
+    """Only shown with --verbose; the default output stays a tidy summary."""
+    if VERBOSE:
+        print(*a, file=sys.stderr, flush=True)
+
+
+def _chrome_call(method, url, headers, payload, timeout=35):
+    """A request that looks like Chrome from the socket up.
+
+    urllib sends Python's TLS handshake under a Chrome user agent, an obvious
+    automation tell. curl_cffi reuses Chrome's TLS/HTTP2 shape. Returns None
+    when the library is missing or the call fails, so callers keep urllib.
+    """
+    if _curl_cffi is None:
+        return None
+    h = {k: v for k, v in (headers or {}).items() if k.lower() != "user-agent"}
+    try:
+        r = _curl_cffi.request(
+            method, url,
+            headers=h,
+            data=json.dumps(payload).encode() if payload is not None else None,
+            impersonate="chrome154", timeout=timeout, allow_redirects=False,
+        )
+    except Exception:
+        return None
+    try:
+        return r.status_code, json.loads(r.text)
+    except ValueError:
+        return r.status_code, r.text
+
+
+def http_json(url, payload=None, headers=None, timeout=35):
+    data = json.dumps(payload).encode() if payload is not None else None
+    h = dict(UA)
+    if data is not None:
+        h["Content-Type"] = "application/json"
+    h.update(headers or {})
+    shaped = _chrome_call("POST" if data is not None else "GET", url, h, payload, timeout)
+    if shaped is not None:
+        return shaped
+    req = urllib.request.Request(url, data=data, headers=h, method="POST" if data else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read().decode()
+            try:
+                return r.status, json.loads(body)
+            except ValueError:
+                return r.status, body
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()
+        try:
+            return e.code, json.loads(body)
+        except ValueError:
+            return e.code, body
+
+
+def gql(query, variables):
+    return http_json(GH, {"query": query, "variables": variables})
+
+
+# --------------------------------------------------------------------------
+# browser helper (real Chrome via nodriver)
+# --------------------------------------------------------------------------
+
+def _chrome_bin():
+    explicit = os.environ.get("CHROME_PATH") or os.environ.get("CHROME_BIN")
+    if explicit and os.path.exists(explicit):
+        return explicit
+    base = os.path.join(HOME, ".cache/ms-playwright")
+    if os.path.isdir(base):
+        for b in sorted((d for d in os.listdir(base) if re.match(r"^chromium-\d+$", d)),
+                        key=lambda d: int(d.split("-")[1]), reverse=True):
+            for sub in ("chrome-linux64", "chrome-linux"):
+                p = os.path.join(base, b, sub, "chrome")
+                if os.path.exists(p):
+                    return p
+    for p in ("/usr/bin/google-chrome-stable", "/usr/bin/google-chrome",
+              "/usr/bin/chromium", "/usr/bin/chromium-browser"):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def run_browser(mode, email, password, timeout=360):
+    """Drive the real signup/login page and return the session token it stores.
+
+    mode is "signup" or "login". The page's own Turnstile widget passes by
+    itself in a normal Chrome, so no token juggling and no human clicking.
+    """
+    py = EZ_PY if os.path.exists(EZ_PY) else sys.executable
+    cmd = [py, BROWSER_SIGNUP, email, password, str(timeout)]
+    if mode == "login":
+        cmd.insert(2, "--login")
+    env = dict(os.environ)
+    chrome = _chrome_bin()
+    if chrome:
+        env.setdefault("CHROME_PATH", chrome)
+    detail(f"  browser {mode} for {email}")
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=timeout + 120, env=env)
+    except FileNotFoundError:
+        raise Fail(f"browser helper missing ({py} or {BROWSER_SIGNUP})")
+    except subprocess.TimeoutExpired:
+        raise Fail(f"browser {mode} timed out after {timeout}s")
+    tok = ""
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line.count(".") == 2 and len(line) > 100:
+            tok = line
+    if r.returncode != 0 or not tok:
+        tail = [l.strip() for l in (r.stderr or "").splitlines() if l.strip()][-4:]
+        raise Fail(f"browser {mode} failed: {' / '.join(tail)[:300]}")
+    detail("  session token captured")
+    return tok
+
+
+# --------------------------------------------------------------------------
+# maildrop
+# --------------------------------------------------------------------------
+
+def maildrop(query, variables):
+    last = None
+    for _ in range(3):
+        try:
+            st, res = http_json(MAIL, {"query": query, "variables": variables}, timeout=25)
+            if isinstance(res, dict):
+                return res
+            last = res
+        except Exception as e:
+            last = e
+        time.sleep(2)
+    raise Fail(f"maildrop: {last}")
+
+
+def inbox(local):
+    res = maildrop("query($m:String!){inbox(mailbox:$m){id headerfrom subject date}}", {"m": local})
+    return (res.get("data") or {}).get("inbox") or []
+
+
+def message_text(local, mid):
+    res = maildrop(
+        "query($m:String!,$i:String!){message(mailbox:$m,id:$i){subject data html}}",
+        {"m": local, "i": mid},
+    )
+    m = (res.get("data") or {}).get("message") or {}
+    return f"{m.get('subject') or ''} {m.get('data') or ''} {m.get('html') or ''}"
+
+
+def poll_code(local, since=None, timeout=240):
+    deadline = time.time() + timeout
+    last_note = 0.0
+    while time.time() < deadline:
+        try:
+            msgs = inbox(local)
+        except Fail as e:
+            log(f"  mail retry: {e}")
+            time.sleep(4)
+            continue
+        cands = [m for m in msgs if "tokenrouter" in (m.get("headerfrom", "") + m.get("subject", "")).lower()]
+        if since:
+            cands = [m for m in cands if m.get("date", "") >= since]
+        cands.sort(key=lambda m: m.get("date", ""), reverse=True)
+        if cands:
+            m = cands[0]
+            text = message_text(local, m["id"])
+            codes = re.findall(r"(?<!\d)(\d{8})(?!\d)", text)
+            if codes:
+                log(f"  code from {m['date']}")
+                return codes[0]
+        if time.time() - last_note > 20:
+            last_note = time.time()
+            log(f"  waiting for mail ({int(deadline - time.time())}s left)")
+        time.sleep(4)
+    raise Fail("verification email did not arrive")
+
+
+# --------------------------------------------------------------------------
+# tokenrouter backend
+# --------------------------------------------------------------------------
+
+def jwt_payload(tok):
+    part = tok.split(".")[1]
+    part += "=" * (-len(part) % 4)
+    return json.loads(base64.urlsafe_b64decode(part))
+
+
+def parse_token(raw):
+    tok = " ".join(str(raw).split())
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    tok = tok.strip("\"' ")
+    if len(tok.split(".")) != 3:
+        raise Fail("that does not look like a JWT (expected three dot-separated parts)")
+    try:
+        payload = jwt_payload(tok)
+    except Exception as e:
+        raise Fail(f"could not decode token payload: {e}")
+    return tok, payload
+
+
+def read_token(arg=None):
+    if arg:
+        return arg
+    if sys.stdin.isatty():
+        return getpass.getpass("pbd token (localStorage.token): ")
+    return sys.stdin.read()
+
+
+def pbd_exchange(pbd_token, pbd_user_id):
+    body, cookies, last = None, [], None
+    for attempt in (1, 2, 3):
+        req = urllib.request.Request(
+            TR + "/api/user/pbd-login",
+            data=json.dumps({"token": pbd_token, "userId": pbd_user_id}).encode(),
+            headers={"Content-Type": "application/json", **UA},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=35) as r:
+                cookies = r.headers.get_all("Set-Cookie") or []
+                body = json.loads(r.read().decode())
+            break
+        except urllib.error.HTTPError as e:
+            raise SessionExpired(f"pbd-login {e.code}: {e.read().decode()[:120]}")
+        except Exception as e:
+            last = e
+            log(f"  pbd-login network error ({e}); retry")
+            time.sleep(3)
+    if body is None:
+        raise Fail(f"pbd-login: {last}")
+    if not body.get("success") or not (body.get("data") or {}).get("id"):
+        raise SessionExpired(f"pbd-login: {json.dumps(body)[:160]}")
+    cookie = next((c.split(";")[0] for c in cookies if c.startswith("session=")), "")
+    return body["data"], cookie
+
+
+def console(method, path, pbd_token, profile_id, cookie, payload=None):
+    h = {
+        **UA,
+        "Authorization": "Bearer " + pbd_token,
+        "TokenRouter-User": str(profile_id),
+        "Accept": "application/json, text/plain, */*",
+    }
+    if cookie:
+        h["Cookie"] = cookie
+    if payload is not None:
+        h["Content-Type"] = "application/json"
+    last = None
+    for attempt in (1, 2, 3):
+        shaped = _chrome_call(method, TR + path, h, payload, 35)
+        if shaped is not None:
+            return shaped
+        req = urllib.request.Request(
+            TR + path,
+            data=json.dumps(payload).encode() if payload is not None else None,
+            headers=h,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=35) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode()
+            try:
+                return e.code, json.loads(body)
+            except ValueError:
+                return e.code, body[:200]
+        except Exception as e:
+            last = e
+            log(f"  console {path} network error ({e}); retry")
+            time.sleep(3)
+    raise Fail(f"console {path}: {last}")
+
+
+def create_key(pbd_token, profile_id, cookie, name, allow_ips=""):
+    payload = {
+        "name": name,
+        "remain_quota": 0,
+        # -1 never expires, but the backend only allows that together with
+        # an IP allowlist of /24 or narrower; otherwise 30 days is the cap.
+        "expired_time": -1 if allow_ips else int(time.time()) + 30 * 86400,
+        "unlimited_quota": True,
+        "model_limits_enabled": False,
+        "model_limits": "",
+        "allow_ips": allow_ips,
+        "group": "",
+        "cross_group_retry": False,
+    }
+    st, res = console("POST", "/api/token/", pbd_token, profile_id, cookie, payload)
+    if st == 200 and isinstance(res, dict) and res.get("success"):
+        return res["data"].get("key") or "", res["data"].get("id")
+    raise Fail(f"create key: {st} {json.dumps(res)[:200]}")
+
+
+def verify_key(sk):
+    """Probe the model list. Returns "ok", "ip" (allowlist mismatch) or "fail"."""
+    req = urllib.request.Request(MODELS, headers={"Authorization": f"Bearer {sk}"})
+    try:
+        with urllib.request.urlopen(req, timeout=35) as r:
+            body = r.read().decode()
+            return "ok" if r.status == 200 and '"data"' in body else "fail"
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode()
+        except Exception:
+            body = ""
+        return "ip" if "IP_NOT_ALLOWED" in body else "fail"
+    except Exception:
+        return "fail"
+
+
+def refresh_session(email, password, device_id=None):
+    device_id = device_id or str(uuid.uuid4())
+    st, res = gql(LOGIN_Q, {
+        "account": email,
+        "password": password,
+        "deviceId": device_id,
+        "loginMethod": "PASSWORD",
+    })
+    node = (res.get("data") or {}).get("builderLogin", {}) if isinstance(res, dict) else {}
+    if node.get("result") == "SUCCESS" and (node.get("data") or {}).get("token"):
+        return node["data"]["token"], device_id
+
+    if node.get("result") != "NEED_LOGIN_VERIFICATION":
+        raise SessionExpired(f"login: {json.dumps(res)[:180]}")
+
+    # Verification code required: only the real page can pass the Turnstile
+    # gate on that request, so let the browser log in and hand back the token.
+    activate_identity(email)
+    log(f"[login] {email} needs an emailed code; driving the site")
+    return run_browser("login", email, password), device_id
+
+
+# --------------------------------------------------------------------------
+# accounts file
+# --------------------------------------------------------------------------
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def load_accounts():
+    accs = {}
+    if not os.path.exists(ACC):
+        return accs
+    for line in open(ACC, encoding="utf-8"):
+        line = line.rstrip("\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) < 3:
+            continue
+        label, email, password = cols[0].strip(), cols[1].strip(), cols[2].strip()
+        user_id = cols[3].strip() if len(cols) > 3 and UUID_RE.match(cols[3].strip()) else ""
+        token = cols[4].strip() if len(cols) > 4 else ""
+        device = cols[5].strip() if len(cols) > 5 else ""
+        provider = cols[6].strip() if len(cols) > 6 else ""
+        mail_pass = cols[7].strip() if len(cols) > 7 else ""
+        accs[label] = {
+            "label": label, "email": email, "password": password,
+            "user_id": user_id, "pbd_token": token, "device_id": device,
+            "mail_provider": provider, "mail_password": mail_pass,
+        }
+    return accs
+
+
+def save_accounts(accs):
+    os.makedirs(CFG, exist_ok=True)
+    tmp = ACC + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("# label\temail\tpassword\tpbd-user-id\tpbd-token\tdevice-id"
+                "\tmail-provider\tmail-password\n")
+        for a in accs.values():
+            f.write("\t".join([
+                a["label"], a["email"], a["password"], a["user_id"],
+                a["pbd_token"], a["device_id"],
+                a.get("mail_provider", ""), a.get("mail_password", ""),
+            ]) + "\n")
+    os.replace(tmp, ACC)
+    os.chmod(ACC, 0o600)
+
+
+def add_account(accs, label, raw_token, email="", password="",
+                mail_provider="", mail_password=""):
+    tok, payload = parse_token(raw_token)
+    exp = payload.get("exp")
+    if isinstance(exp, (int, float)) and exp <= time.time():
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp))
+        raise Fail(f"token expired {when}; log in again and copy a fresh localStorage.token")
+    user_id = payload.get("userId") or payload.get("user_id")
+    if not user_id:
+        raise Fail("token has no userId claim")
+    email = (email or payload.get("email") or "").strip()
+    password = (password or "").strip()
+    if any(c in password for c in "\t\r\n"):
+        raise Fail("password contains a tab or newline")
+
+    detail(f"[{label}] checking token for {email or user_id}")
+    try:
+        profile, _ = pbd_exchange(tok, user_id)
+    except SessionExpired as e:
+        raise Fail(f"token rejected by pbd-login: {e}")
+
+    old = accs.get(label)
+    if old and (old["email"] != email or old["password"] != password or old["pbd_token"] != tok):
+        detail(f"[{label}] replacing stored session ({old['email']})")
+    accs[label] = {
+        "label": label, "email": email, "password": password,
+        "user_id": user_id, "pbd_token": tok, "device_id": old["device_id"] if old else "",
+        "mail_provider": mail_provider or (old or {}).get("mail_provider", ""),
+        "mail_password": mail_password or (old or {}).get("mail_password", ""),
+    }
+    save_accounts(accs)
+    if isinstance(exp, (int, float)):
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp))
+        detail(f"[{label}] stored (user {profile.get('id')}, token expires {when})")
+    else:
+        detail(f"[{label}] stored (user {profile.get('id')})")
+    return accs[label]
+
+
+def append_keys(label, keys):
+    os.makedirs(CFG, exist_ok=True)
+    existing = set()
+    if os.path.exists(KEYS):
+        existing = {l.rstrip("\n") for l in open(KEYS, encoding="utf-8")}
+    added = []
+    with open(KEYS, "a", encoding="utf-8") as f:
+        for sk in keys:
+            line = f"{label}|{sk}"
+            if line not in existing:
+                f.write(line + "\n")
+                existing.add(line)
+                added.append(line)
+    os.chmod(KEYS, 0o600)
+    return added
+
+
+# --------------------------------------------------------------------------
+# flows
+# --------------------------------------------------------------------------
+
+def gen_password():
+    body = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
+    return f"Tr#{body}Aa9"
+
+
+def pace_gap():
+    """Seconds to idle between signups. Bursts are what trigger throttles."""
+    raw = os.environ.get("TR_PACE", "").strip().lower()
+    if raw in ("off", "none", "0"):
+        return 0.0
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return random.uniform(45, 120)
+
+
+PROXIES = os.path.join(CFG, "proxies.txt")
+
+
+def _mask_proxy(proxy):
+    return re.sub(r"//[^@/]+@", "//***@", proxy)
+
+
+def proxy_pool():
+    """Optional signup routes: one proxy URL per line, blanks/# ignored."""
+    if not os.path.exists(PROXIES):
+        return []
+    pool = []
+    for raw in open(PROXIES, encoding="utf-8"):
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            pool.append(line)
+    return pool
+
+
+def usable_proxy():
+    """Pick a live proxy and report its egress; None keeps the local link.
+
+    One account, one address: the signup browser leaves through a different
+    network than the previous account, so the site cannot cluster identities
+    by IP. If no proxies.txt exists this is a no-op.
+    """
+    pool = proxy_pool()
+    random.shuffle(pool)
+    for proxy in pool[:5]:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(
+            {"http": proxy, "https": proxy}))
+        try:
+            with opener.open("https://api.ipify.org", timeout=12) as r:
+                ip = r.read().decode().strip()
+        except Exception:
+            detail(f"  proxy {_mask_proxy(proxy)} unreachable")
+            continue
+        if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+            return proxy, ip
+    return None, None
+
+
+def identity_file(key):
+    return os.path.join(CFG, "identities", f"{re.sub(r'[^A-Za-z0-9._@-]', '_', key)}.json")
+
+
+def activate_identity(key=None, fresh=False):
+    """Install the account's fingerprint for the next browser run.
+
+    A re-login must look like the machine that signed up, so the identity is
+    written next to the account (keyed by mailbox) and reloaded for every
+    later visit. `fresh` is for a brand-new account: it must never inherit
+    the fingerprint of the account created before it.
+    """
+    if not fresh and os.environ.get("TR_IDENTITY"):
+        return identity.Identity.from_env()
+    path = identity_file(key) if key else None
+    if path and os.path.isfile(path):
+        try:
+            ident = identity.Identity(json.load(open(path, encoding="utf-8")))
+            os.environ["TR_IDENTITY"] = ident.to_env()
+            return ident
+        except Exception:
+            pass
+    ident = identity.generate()
+    os.environ["TR_IDENTITY"] = ident.to_env()
+    if path:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(ident.raw, f)
+    return ident
+
+
+def create_account(accs, label):
+    """Register a fresh maildrop account end to end, no human in the loop.
+
+    TokenRouter's mailer sometimes queues verification codes for 10+ minutes
+    and flushes them in a batch. Abandoning the mailbox on the first timeout
+    throws away a code that is still coming, so a failure re-drives the same
+    address once: a late code lands in the same inbox and completes the form.
+    """
+    # No fixed `tr` prefix or fixed length: the local part is visible to the
+    # site, and a repeating shape is another string that clusters accounts.
+    provider = (os.environ.get("TR_MAIL_PROVIDER") or "mailtm").lower()
+    try:
+        box = inboxes.create(provider)
+    except Exception as exc:
+        detail(f"[{label}] {provider} mailbox failed ({exc}); falling back to maildrop")
+        box = inboxes.create("maildrop")
+    email, password = box.address, gen_password()
+    for key, value in box.to_env().items():
+        os.environ[key] = value
+    ident = activate_identity(email, fresh=True)
+    detail(f"[{label}] mailbox {email}")
+    detail(f"[{label}] fingerprint {ident.summary()}")
+    detail(f"[{label}] password {password}")
+    proxy = None
+    if not os.environ.get("TR_PROXY"):
+        proxy, egress = usable_proxy()
+        if proxy:
+            os.environ["TR_PROXY"] = proxy
+            log(f"[{label}] signup route {egress} ({_mask_proxy(proxy)})")
+    try:
+        last = None
+        for attempt in (1, 2):
+            try:
+                token = run_browser("signup", email, password, 360 if attempt == 1 else 600)
+                return add_account(accs, label, token, email, password,
+                                   box.provider, box.password)
+            except Fail as e:
+                last = e
+                if "rate limit" in str(e).lower() or "too many verification" in str(e).lower():
+                    raise
+                if attempt == 1:
+                    log(f"[{label}] no code yet for {email}; keeping the mailbox and retrying")
+                    time.sleep(5)
+        raise last
+    finally:
+        if proxy:
+            os.environ.pop("TR_PROXY", None)
+        if os.environ.pop("TR_ROTATE_OWNED", None):
+            # A route the rotator chose belongs to this account only; the next
+            # signup rotates on rather than inheriting it.
+            os.environ.pop("TR_PROXY", None)
+
+
+def account_balance(pbd_token, profile_id, cookie):
+    """Spendable balance for the account; None when the probe fails.
+
+    TokenRouter grants nothing on signup, so a fresh account sits at 0 and
+    every key it owns answers 403 insufficient_user_quota. Surfacing the
+    number keeps the harvest honest about what it produced.
+    """
+    try:
+        st, res = console("GET", "/api/user/self/balance", pbd_token, profile_id, cookie)
+    except Fail:
+        return None
+    if st != 200 or not isinstance(res, dict) or not res.get("success"):
+        return None
+    data = res.get("data") or {}
+    for field in ("totalBalance", "balance", "effectiveCapacity"):
+        value = data.get(field)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+def mint_keys(acc, count, verify=True, allow_ips=None):
+    pbd_token, cookie, profile = None, None, None
+    try:
+        profile, cookie = pbd_exchange(acc["pbd_token"], acc["user_id"])
+        pbd_token = acc["pbd_token"]
+    except SessionExpired as e:
+        log(f"[{acc['label']}] session expired ({e}); re-login")
+        token, device = refresh_session(acc["email"], acc["password"],
+                                        acc["device_id"] or None)
+        acc["pbd_token"], acc["device_id"] = token, device
+        user_id = acc["user_id"] or jwt_payload(token)["userId"]
+        acc["user_id"] = user_id
+        profile, cookie = pbd_exchange(token, user_id)
+        pbd_token = token
+
+    allow = detect_allow() if allow_ips is None else allow_ips
+    if allow:
+        detail(f"[{acc['label']}] keys never expire (IP allowlist {allow})")
+    else:
+        detail(f"[{acc['label']}] keys expire in 30 days, no IP restriction")
+
+    balance = account_balance(pbd_token, profile["id"], cookie)
+    if balance is not None and balance <= 0:
+        log(f"[{acc['label']}] balance $0.00: keys mint fine, chat needs credit")
+    else:
+        detail(f"[{acc['label']}] balance {balance}")
+
+    out = []
+    for i in range(1, count + 1):
+        name = acc["label"] if i == 1 else f"{acc['label']}-{i}"
+        key, key_id = create_key(pbd_token, profile["id"], cookie, name, allow)
+        sk = key if key.startswith("sk-") else f"sk-{key}"
+        # A failed probe is a warning, not a failure: the key exists on the
+        # account either way, so throwing it away only wastes an account.
+        state = "unchecked"
+        if verify:
+            state = verify_key(sk)
+            if state == "ip":
+                detail(f"[{acc['label']}] key {sk[:10]}... outside allowlist {allow or '(none)'}")
+            elif state == "fail":
+                detail(f"[{acc['label']}] key {sk[:10]}... rejected by the model list")
+        detail(f"[{acc['label']}] key {i}: {sk[:14]}...{sk[-4:]} (id {key_id})")
+        out.append((sk, state))
+    return out
+
+
+def refresh_keys(allow):
+    """Make every existing key non-expiring and give it the current allowlist.
+
+    Keys created before the allowlist was learned, and keys minted with an old
+    allowlist, are rewritten here so they keep working after the ISP moves.
+    With an empty allowlist (--any-ip) there is nothing to refresh.
+    """
+    if not allow:
+        return 0, 0, []
+    accs = load_accounts()
+    updated = skipped = 0
+    errors = []
+    for label, acc in accs.items():
+        try:
+            try:
+                profile, cookie = pbd_exchange(acc["pbd_token"], acc["user_id"])
+                pbd_token = acc["pbd_token"]
+            except SessionExpired:
+                token, device = refresh_session(acc["email"], acc["password"],
+                                                acc["device_id"] or None)
+                acc["pbd_token"], acc["device_id"] = token, device
+                acc["user_id"] = acc["user_id"] or jwt_payload(token)["userId"]
+                pbd_token = token
+                profile, cookie = pbd_exchange(token, acc["user_id"])
+            st, res = console("GET", "/api/token/?p=0&size=100", pbd_token, profile["id"], cookie)
+            if st != 200 or not isinstance(res, dict) or not res.get("success"):
+                errors.append(f"{label}: list keys failed ({st})")
+                continue
+            for it in (res.get("data") or {}).get("items") or []:
+                if it.get("expired_time") == -1 and (it.get("allow_ips") or "") == allow:
+                    skipped += 1
+                    continue
+                payload = {
+                    "id": it["id"],
+                    "name": it.get("name", label),
+                    "remain_quota": it.get("remain_quota", 0),
+                    "expired_time": -1,
+                    "unlimited_quota": it.get("unlimited_quota", True),
+                    "model_limits_enabled": it.get("model_limits_enabled", False),
+                    "model_limits": it.get("model_limits") or "",
+                    "allow_ips": allow,
+                    "group": it.get("group") or "",
+                    "cross_group_retry": it.get("cross_group_retry", False),
+                }
+                st2, res2 = console("PUT", "/api/token/", pbd_token, profile["id"], cookie, payload)
+                if st2 == 200 and isinstance(res2, dict) and res2.get("success"):
+                    updated += 1
+                    detail(f"[{label}] refreshed {it.get('name')} (id {it['id']})")
+                else:
+                    msg = (res2 or {}).get("message") if isinstance(res2, dict) else ""
+                    errors.append(f"{label}: refresh {it.get('name')} failed ({st2}) {msg}"[:160])
+            save_accounts(accs)
+        except Exception as exc:
+            errors.append(f"{label}: {type(exc).__name__}: {exc}")
+    return updated, skipped, errors
+
+
+def push_ninerouter(label, minted):
+    """Add each key to the less-loaded TokenRouter node in 9router.
+
+    minted is [(key, verify state)]. Returns (per_node_added, already_present,
+    errors). Keys already in either node are skipped, so re-running never
+    duplicates a connection.
+    """
+    added, skipped, errors = {}, 0, []
+    if not USE_9ROUTER or not minted:
+        return added, skipped, errors
+    for sk, state in minted:
+        try:
+            status, node = nr9.add_key(sk, label,
+                                       test_status="active" if state == "ok" else "unknown")
+        except nr9.Error as exc:
+            errors.append(str(exc))
+            continue
+        if status == "added":
+            added[node] = added.get(node, 0) + 1
+        elif status == "exists":
+            skipped += 1
+    return added, skipped, errors
+
+
+def report_account(label, email, minted, allow, reused, added, skipped, errors):
+    kind = "existing" if reused else "new"
+    log(f"[{label}] {email} ({kind})")
+    if minted:
+        expiry = "never expire" if allow else "expire in 30 days"
+        if allow:
+            expiry += f", allowlist {allow}"
+        log(f"  keys     {len(minted)} minted · {expiry}")
+        states = [st for _, st in minted]
+        if "ok" in states or "fail" in states or "ip" in states:
+            parts = []
+            for state, text in (("ok", "working"), ("ip", "outside allowlist"), ("fail", "rejected")):
+                if states.count(state):
+                    parts.append(f"{states.count(state)} {text}")
+            log(f"  verify   {' · '.join(parts)}")
+    if not USE_9ROUTER:
+        return
+    parts = [f"{added[n]} → {n}" for n in nr9.NODES if added.get(n)]
+    if skipped:
+        parts.append(f"{skipped} already present")
+    if errors:
+        parts.append(f"{len(errors)} failed")
+    if len(parts) == (1 if errors else 0):
+        # Nothing landed, and 9router is the reason (usually not running).
+        log(f"  9router  skipped: {errors[0][:90]}")
+    else:
+        log(f"  9router  {' · '.join(parts)}")
+    for msg in errors:
+        detail(f"    error: {msg}")
+
+
+def sync_9router():
+    """Backfill keys already in keys.txt that 9router does not have yet."""
+    if not os.path.exists(KEYS):
+        log("no keys.txt yet")
+        return 0
+    total_added, total_skipped, errors = {}, 0, []
+    for raw in open(KEYS, encoding="utf-8"):
+        line = raw.strip()
+        if not line or "|" not in line:
+            continue
+        label, sk = line.split("|", 1)
+        added, skipped, errs = push_ninerouter(label, [(sk, "unchecked")])
+        for node, n in added.items():
+            total_added[node] = total_added.get(node, 0) + n
+        total_skipped += skipped
+        errors += errs
+    parts = [f"{total_added[n]} → {n}" for n in nr9.NODES if total_added.get(n)]
+    if total_skipped:
+        parts.append(f"{total_skipped} already present")
+    if errors:
+        parts.append(f"{len(errors)} failed")
+    log(f"9router sync: {' · '.join(parts) if parts else 'nothing to add'}")
+    for msg in errors:
+        detail(f"  error: {msg}")
+    try:
+        counts = nr9.counts()
+        log("  totals   " + " · ".join(f"{n} {counts.get(n, 0)}" for n in nr9.NODES))
+    except nr9.Error:
+        pass
+    return 1 if errors else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="tokenrouter-keys",
+        description="Harvest TokenRouter API keys into 9router.",
+        epilog="Keys never expire and carry an allowlist covering every /24 this "
+               "machine has egressed from (learned per run, see allow.txt); each "
+               "run also rewrites older keys to match. New keys are added to "
+               "9router automatically, balanced across DeepSeek-TR and "
+               "DeepSeek-TR-2. Accounts are paced 45-120 s apart (TR_PACE=0 "
+               "disables) and the run stops if the site throttles verification "
+               "mail. Add one proxy per line to ~/.config/tokenrouter/"
+               "proxies.txt to give each signup its own egress, or set TR_PROXY. "
+               "Use --any-ip for plain 30-day keys, --no-9router to skip "
+               "9router, --sync-9router to backfill, -v for detail.",
+    )
+    ap.add_argument("--accounts", type=int, default=1, help="new accounts to create when no labels are given")
+    ap.add_argument("--keys", type=int, default=1, help="keys per account")
+    ap.add_argument("--no-verify", action="store_true", help="skip the model-list check")
+    ap.add_argument("--add", metavar="LABEL", help="import a browser session token under this label")
+    ap.add_argument("--token", help="pbd token for --add (default: stdin or prompt)")
+    ap.add_argument("--email", help="account email for --add (default: from the token)")
+    ap.add_argument("--password", help="account password for --add (optional; only used to re-login later)")
+    ap.add_argument("--no-mint", action="store_true", help="store the token but create no keys")
+    ap.add_argument("--allow-ip", metavar="CIDR",
+                    help="explicit allowlist for never-expiring keys (default: every "
+                         "network this machine has been seen egressing from)")
+    ap.add_argument("--any-ip", action="store_true",
+                    help="30-day keys with no IP restriction (expire after 30 days)")
+    ap.add_argument("--refresh", action="store_true",
+                    help="rewrite existing keys to never-expire with the current "
+                         "allowlist, then exit")
+    ap.add_argument("--no-refresh", action="store_true",
+                    help="skip the automatic refresh pass before harvesting")
+    ap.add_argument("--no-rotate", action="store_true",
+                    help="keep the current egress instead of rotating before each account")
+    ap.add_argument("--rotate-chain", metavar="LIST",
+                    help="rotator strategy order, e.g. proxy,router,adb")
+    ap.add_argument("--rotate-wait", type=float, metavar="SEC",
+                    help="seconds to wait for the new address (default 30)")
+    ap.add_argument("--no-9router", action="store_true", help="do not push keys into 9router")
+    ap.add_argument("--sync-9router", action="store_true",
+                    help="push every key in keys.txt that 9router is missing, then exit")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="show every step (browser, token, key ids, 9router errors)")
+    ap.add_argument("labels", nargs="*", help="labels to create or reuse")
+    args = ap.parse_args()
+
+    global VERBOSE, USE_9ROUTER, DETECTED_ALLOW
+    VERBOSE = args.verbose
+    USE_9ROUTER = not args.no_9router
+
+    if args.allow_ip and args.any_ip:
+        ap.error("--allow-ip and --any-ip are mutually exclusive")
+    allow = None
+    # Never-expiring keys need an allowlist, and this link's egress IP moves
+    # between networks, so the allowlist is the union of every /24 seen so far
+    # (persisted in allow.txt and extended on each run).
+    if args.any_ip:
+        allow = ""
+    elif args.allow_ip:
+        DETECTED_ALLOW = args.allow_ip.strip()
+        allow = DETECTED_ALLOW
+    else:
+        allow = observe_networks()
+
+    if args.sync_9router:
+        return sync_9router()
+
+    if args.refresh:
+        updated, skipped, errors = refresh_keys(allow)
+        log(f"refresh: {updated} key(s) non-expiring · {skipped} already current "
+            f"· {len(errors)} failed")
+        log(f"  allowlist {allow or '(none)'}")
+        for msg in errors:
+            log(f"  {msg}")
+        return 1 if errors else 0
+
+    os.makedirs(CFG, exist_ok=True)
+    if not args.no_refresh and allow:
+        try:
+            updated, skipped, errors = refresh_keys(allow)
+            if updated:
+                log(f"refresh  {updated} existing key(s) made non-expiring")
+            for msg in errors:
+                detail(f"refresh error: {msg}")
+        except Exception as exc:
+            detail(f"refresh skipped: {type(exc).__name__}: {exc}")
+    accs = load_accounts()
+    count = max(1, args.keys)
+    totals = {"accounts": 0, "keys": 0, "failed": 0}
+    nodes = {}
+
+    def harvest(label, reused):
+        """Mint keys for one account, store them, hand them to 9router."""
+        acc = accs[label] if reused else create_account(accs, label)
+        minted = []
+        if not args.no_mint:
+            try:
+                minted = mint_keys(acc, count, verify=not args.no_verify, allow_ips=allow)
+            except Fail as e:
+                if not turnstile_gated(e):
+                    raise
+                detail(f"[{label}] stored session can no longer mint ({e}); re-login")
+                token, device = refresh_session(acc["email"], acc["password"],
+                                                acc["device_id"] or None)
+                acc["pbd_token"], acc["device_id"] = token, device
+                acc["user_id"] = acc["user_id"] or jwt_payload(token)["userId"]
+                minted = mint_keys(acc, count, verify=not args.no_verify, allow_ips=allow)
+            save_accounts(accs)
+            for line in append_keys(label, [sk for sk, _ in minted]):
+                print(line, flush=True)
+        added, skipped, errors = push_ninerouter(label, minted)
+        report_account(label, acc["email"], minted, allow, reused, added, skipped, errors)
+        totals["accounts"] += 1
+        totals["keys"] += len(minted)
+        for node, n in added.items():
+            nodes[node] = nodes.get(node, 0) + n
+
+    if args.add:
+        label = args.add
+        try:
+            reused = label in accs
+            acc = add_account(accs, label, read_token(args.token), args.email or "", args.password or "")
+            if args.no_mint:
+                log(f"[{label}] {acc['email']} stored, no keys requested")
+                return 0
+            minted = mint_keys(acc, count, verify=not args.no_verify, allow_ips=allow)
+            save_accounts(accs)
+            for line in append_keys(label, [sk for sk, _ in minted]):
+                print(line, flush=True)
+            added, skipped, errors = push_ninerouter(label, minted)
+            report_account(label, acc["email"], minted, allow, reused, added, skipped, errors)
+            return 0
+        except Fail as e:
+            log(f"[{label}] FAILED: {e}")
+            return 1
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            log(f"[{label}] FAILED: {type(e).__name__}: {e}")
+            return 1
+
+    labels = list(args.labels)
+    if not labels:
+        # Reserve each label as it is handed out; computing them from the
+        # unmodified accs would repeat the same label for every account.
+        taken = set(accs)
+        for _ in range(max(1, args.accounts)):
+            n = 1
+            while f"tr{n}" in taken:
+                n += 1
+            taken.add(f"tr{n}")
+            labels.append(f"tr{n}")
+
+    warn_throttle()
+    ip_counts = {}
+    ip_max = max(1, int(os.environ.get("TR_IP_MAX", "2") or 2))
+    rotate = not args.no_rotate
+    for index, label in enumerate(labels):
+        reused = label in accs
+        rotated = False
+        if rotate and not reused:
+            res = rt.rotate(chain=[c.strip() for c in args.rotate_chain.split(",")] if args.rotate_chain else None,
+                            wait=args.rotate_wait)
+            if res["ok"] and res["changed"]:
+                rotated = True
+                ip_counts = {}
+                allow = observe_networks()
+                log(f"[{label}] egress {res['after']} via {res['strategy']} "
+                    f"(was {res['before']})")
+            else:
+                detail(f"[{label}] egress unchanged ({res['after'] or 'unknown'}); "
+                       f"IP cap still applies")
+        ip = (_public_ips(rounds=1) or [""])[0]
+        routed = bool(os.environ.get("TR_PROXY")) or bool(proxy_pool())
+        if ip and not routed and not rotated:
+            made = ip_counts.get(ip, 0)
+            if made >= ip_max:
+                log(f"IP {ip} already carried {made} signup(s); rotate the egress and rerun")
+                break
+            ip_counts[ip] = made + 1
+        try:
+            harvest(label, label in accs)
+        except Fail as e:
+            totals["failed"] += 1
+            text = str(e).lower()
+            if "rate limit" in text or "too many verification" in text:
+                record_throttle()
+                log(f"[{label}] STOP: {e}")
+                log("harvest stopped: IP throttle; rotate the egress or wait 30-60 min")
+                break
+            log(f"[{label}] FAILED: {e}")
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            totals["failed"] += 1
+            log(f"[{label}] FAILED: {type(e).__name__}: {e}")
+        if index + 1 < len(labels):
+            gap = pace_gap()
+            if gap:
+                detail(f"pausing {gap:.0f}s before the next account")
+                time.sleep(gap)
+
+    summary = f"{totals['accounts']} account(s) · {totals['keys']} key(s)"
+    if USE_9ROUTER:
+        parts = [f"{nodes[n]} → {n}" for n in nr9.NODES if nodes.get(n)]
+        try:
+            counts = nr9.counts()
+            parts.append("totals " + " / ".join(f"{n} {counts.get(n, 0)}" for n in nr9.NODES))
+        except nr9.Error:
+            pass
+        summary += " · 9router " + (", ".join(parts) if parts else "unchanged")
+    if totals["failed"]:
+        summary += f" · {totals['failed']} failed"
+    log("done: " + summary)
+    return 1 if totals["failed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

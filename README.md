@@ -1,0 +1,106 @@
+# tokenrouter-keys
+
+Automates TokenRouter account creation and API-key minting, then pushes every
+key into 9router. Each signup burns a fresh identity: new mailbox, new Chrome
+profile, new window/language, and — when a rotation route is configured — a new
+egress address.
+
+The browser is the site's own page, driven with a real Chrome. Turnstile is
+solved by the page's own callback, so no solver service is involved.
+
+## Layout
+
+```
+bin/tokenrouter-keys          CLI: create accounts, mint keys, push to 9router
+lib/tokenrouter/browser_signup.py   real-browser signup/login flow
+lib/tokenrouter/identity.py         per-account browser fingerprint
+lib/tokenrouter/inboxes.py          disposable mailbox providers
+lib/tokenrouter/rotator.py          egress rotation + allowlist learning
+lib/tokenrouter/ninerouter.py       9router API client (push + dedupe)
+lib/ezsolver/solver.py              browser launcher (MIT, ismoiloff/EzSolver)
+config/router.env.example           CPE re-dial credentials template
+```
+
+## Requirements
+
+- Linux with Python 3.10+
+- Google Chrome or a Playwright Chromium build (`CHROME_PATH` if not on PATH)
+- `nodriver`, `curl_cffi`
+- X11 or Xvfb (the launcher starts Xvfb when `DISPLAY` is unset)
+
+```bash
+python3 -m venv ~/.local/lib/EzSolver/.venv
+~/.local/lib/EzSolver/.venv/bin/pip install nodriver curl_cffi
+```
+
+## Usage
+
+```bash
+tokenrouter-keys                      # one account, one key, pushed
+tokenrouter-keys --accounts 5         # five accounts
+tokenrouter-keys --refresh            # re-mint for existing accounts
+tokenrouter-keys -v                   # verbose
+```
+
+Keys are written to `~/.config/tokenrouter/keys.txt` as `label|sk-...` and
+printed on stdout. Progress goes to stderr.
+
+## Identity burn
+
+Every account gets:
+
+- a mailbox from `TR_MAIL_PROVIDER` (`mailtm` by default, `maildrop` fallback)
+- a fresh Chrome profile under `~/.config/tokenrouter/profiles/`
+- a generated fingerprint (window size, language) stored at
+  `~/.config/tokenrouter/identities/<mailbox>.json` and reused on later logins
+- optionally, a new egress address from `rotator.py`
+
+`TR_IDENTITY_MODE` controls how far the fingerprint goes:
+
+| mode | behavior |
+| --- | --- |
+| `light` (default) | native UA/platform/GPU, only window and language vary |
+| `full` | UA + UA-CH + OS/GPU/screen overrides (detectable, opt-in) |
+| `off` | stock Chrome, no extra flags, no blank-page pre-navigation |
+
+## Egress rotation
+
+```bash
+python3 lib/tokenrouter/rotator.py --status
+python3 lib/tokenrouter/rotator.py --chain proxy,router,adb,command,tor
+```
+
+Strategies:
+
+- `proxy` — next URL in `~/.config/tokenrouter/proxies.txt`
+- `router` — re-dial the CPE using `~/.config/tokenrouter/router.env`
+- `adb` — toggle mobile data on an attached phone
+- `command` — arbitrary hook in `TR_ROTATE_CMD`
+- `tor` — `NEWNYM` on a local control port
+
+A rotation only counts if the public IPv4 actually changed. Every new /24 is
+appended to `~/.config/tokenrouter/allow.txt`, which keeps minted keys from
+expiring.
+
+## Signup quirks handled
+
+- Turnstile may present a checkbox that never auto-passes; the flow clicks it,
+  reads the widget state, and aborts early when Cloudflare reports a failure
+  instead of burning the whole window.
+- `failed to fetch` is the site's toast for a dead network request. The flow
+  pings the backend before clicking and retries with backoff when a send dies.
+- The registration step has its own Turnstile; both widgets are observed.
+- The signup form requires two agreement checkboxes; they reset when the code
+  is revalidated and are re-ticked before every submit.
+
+## 9router
+
+Keys are pushed to both configured TokenRouter endpoints, balanced per key.
+Credentials live in the 9router config, not here. `ninerouter.py` derives the
+CLI token from the machine id and the local CLI secret and pushes through
+`http://127.0.0.1:20128`.
+
+## License
+
+MIT for the glue; `lib/ezsolver` is MIT by ismoiloff and carries its own
+LICENSE.

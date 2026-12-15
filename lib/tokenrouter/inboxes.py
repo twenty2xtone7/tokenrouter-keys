@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Disposable mailbox backends for the signup flow.
+
+Two providers are supported:
+
+  maildrop  implicit mailboxes: any local part @maildrop.cc exists, read via
+            the GraphQL inbox. Free, no signup, but delivery is inconsistent —
+            codes sometimes land 20+ minutes late.
+  mailtm    explicit account on api.mail.tm. Creation, token and inbox are all
+            JSON HTTP, delivery is usually seconds.
+
+A signup uses exactly one provider per account. The harvester creates the box
+and exports TR_MAIL_* so the browser helper reads the same inbox.
+
+usage:
+  python3 mailbox.py create [mailtm|maildrop]
+  python3 mailbox.py code <address>
+"""
+import json
+import os
+import re
+import secrets
+import string
+import sys
+import time
+import urllib.error
+import urllib.request
+
+MAILTM = "https://api.mail.tm"
+MAILDROP = "https://api.maildrop.cc/graphql"
+CODE_RE = re.compile(r"\b(\d{6,8})\b")
+
+
+class MailError(Exception):
+    pass
+
+
+def _http(url, payload=None, token=None, method=None, timeout=25):
+    data = json.dumps(payload).encode() if payload is not None else None
+    headers = {"Content-Type": "application/json", "Accept": "application/json",
+               "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                             "(KHTML, like Gecko) Chrome/159.0.8154.6 Safari/537.36"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    # mail.tm answers 429 when two calls land in the same second, and a few
+    # 5xx under load. Both clear on their own; a caller that gives up turns a
+    # working mailbox into an abandoned one.
+    delay = 1.0
+    for attempt in range(4):
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                     method=method or ("POST" if data is not None else "GET"))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read().decode() or "null")
+        except urllib.error.HTTPError as e:
+            body = e.read()[:160]
+            if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise MailError(f"{e.code} {url}: {body!r}")
+        except Exception as e:
+            if attempt < 3:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise MailError(f"{type(e).__name__}: {e}")
+
+
+class Mailbox:
+    def __init__(self, provider, address, password="", token=""):
+        self.provider = provider
+        self.address = address
+        self.local = address.split("@", 1)[0]
+        self.password = password
+        self.token = token
+
+    def to_env(self):
+        return {
+            "TR_MAIL_PROVIDER": self.provider,
+            "TR_MAIL_ADDR": self.address,
+            "TR_MAIL_PASS": self.password,
+            "TR_MAIL_TOKEN": self.token,
+        }
+
+    def as_json(self):
+        return {"provider": self.provider, "address": self.address,
+                "password": self.password, "token": self.token}
+
+    @classmethod
+    def from_env(cls):
+        addr = os.environ.get("TR_MAIL_ADDR", "")
+        if not addr:
+            return None
+        return cls(os.environ.get("TR_MAIL_PROVIDER", "mailtm"), addr,
+                   os.environ.get("TR_MAIL_PASS", ""),
+                   os.environ.get("TR_MAIL_TOKEN", ""))
+
+
+def random_local(prefix=""):
+    # No fixed shape: the local part is visible to the site and a repeating
+    # pattern is another string that clusters accounts.
+    length = secrets.randbelow(5) + 10
+    body = "".join(secrets.choice(string.ascii_lowercase + string.digits)
+                   for _ in range(length))
+    return (prefix or secrets.choice(string.ascii_lowercase)) + body
+
+
+def create_maildrop():
+    return Mailbox("maildrop", f"{random_local()}@maildrop.cc")
+
+
+def create_mailtm():
+    _, domains = _http(f"{MAILTM}/domains")
+    if not isinstance(domains, list) or not domains:
+        raise MailError("mail.tm returned no domains")
+    domain = domains[0]["domain"]
+    address = f"{random_local('p')}@{domain}"
+    password = "Tr#" + secrets.token_urlsafe(12)
+    _http(f"{MAILTM}/accounts", {"address": address, "password": password})
+    token = ""
+    # The account record commits a moment after the 201, so an immediate
+    # /token can answer 401. Retry before declaring the box unusable.
+    for attempt in range(5):
+        try:
+            _, tok = _http(f"{MAILTM}/token",
+                           {"address": address, "password": password})
+            token = (tok or {}).get("token", "")
+            if token:
+                break
+        except MailError as e:
+            if "401" not in str(e) or attempt == 4:
+                raise
+        time.sleep(1.2)
+    if not token:
+        raise MailError("mail.tm did not issue a token")
+    return Mailbox("mailtm", address, password, token)
+
+
+def create(provider=None):
+    provider = (provider or os.environ.get("TR_MAIL_PROVIDER") or "mailtm").lower()
+    if provider == "maildrop":
+        return create_maildrop()
+    if provider == "mailtm":
+        return create_mailtm()
+    raise MailError(f"unknown mail provider {provider!r}")
+
+
+def _refresh_token(box):
+    _, tok = _http(f"{MAILTM}/token", {"address": box.address, "password": box.password})
+    box.token = tok.get("token", "")
+    return box.token
+
+
+def _mailtm_messages(box):
+    try:
+        return _http(f"{MAILTM}/messages", token=box.token)[1] or []
+    except MailError as e:
+        if "401" not in str(e):
+            raise
+        _refresh_token(box)
+        return _http(f"{MAILTM}/messages", token=box.token)[1] or []
+
+
+def _maildrop_messages(box):
+    query = ("query($m:String!){inbox(mailbox:$m){id headerfrom subject date}}")
+    _, res = _http(MAILDROP, {"query": query, "variables": {"m": box.local}})
+    msgs = ((res or {}).get("data") or {}).get("inbox") or []
+    return [{"id": m["id"], "subject": m.get("subject", ""),
+             "from": m.get("headerfrom", ""), "date": m.get("date", ""),
+             "text": m.get("subject", "")} for m in msgs]
+
+
+def messages(box):
+    return _maildrop_messages(box) if box.provider == "maildrop" else _mailtm_messages(box)
+
+
+def message_text(box, mid):
+    if box.provider == "maildrop":
+        query = ("query($m:String!,$id:String!){message(mailbox:$m,id:$id){data}}")
+        _, res = _http(MAILDROP, {"query": query, "variables": {"m": box.local, "id": mid}})
+        return str(((res or {}).get("data") or {}).get("message") or "")
+    _, body = _http(f"{MAILTM}/messages/{mid}", token=box.token)
+    return " ".join(str(body.get(k, "")) for k in ("subject", "text", "intro"))
+
+
+def _tokenrouter(msg):
+    blob = f"{msg.get('from','')} {msg.get('subject','')}".lower()
+    return "tokenrouter" in blob or "token router" in blob
+
+
+def latest_code(box, since=None):
+    """Newest TokenRouter verification code in the box, or None.
+
+    `since` is an epoch second lower bound; providers report dates in their own
+    formats, so a message that cannot be dated is still considered.
+    """
+    try:
+        msgs = messages(box)
+    except MailError:
+        return None
+    hits = [m for m in msgs if _tokenrouter(m)]
+    for msg in reversed(hits):
+        text = message_text(box, msg["id"]) if box.provider == "mailtm" else msg["subject"]
+        joined = f"{msg.get('subject','')} {text}"
+        found = CODE_RE.findall(joined)
+        if found:
+            return found[-1]
+    return None
+
+
+def code_for_env(since=None):
+    """Read the code for whatever mailbox the harvester exported."""
+    box = Mailbox.from_env()
+    if box is None:
+        return None
+    return latest_code(box, since)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "create"
+    if cmd == "create":
+        box = create(sys.argv[2] if len(sys.argv) > 2 else None)
+        print(json.dumps(box.as_json()))
+    elif cmd == "code":
+        box = Mailbox(os.environ.get("TR_MAIL_PROVIDER", "maildrop"), sys.argv[2])
+        print(latest_code(box))
+    elif cmd == "poll":
+        box = Mailbox.from_env()
+        for i in range(int(sys.argv[2]) if len(sys.argv) > 2 else 12):
+            code = latest_code(box)
+            print(int(time.time()), "code", code, flush=True)
+            if code:
+                break
+            time.sleep(5)
