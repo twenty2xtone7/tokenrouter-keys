@@ -82,6 +82,26 @@ ALLOW_FILE = os.path.join(CFG, "allow.txt")
 THROTTLE_FILE = os.path.join(CFG, "throttle.txt")
 
 
+def ensure_cfg():
+    """CFG exists and is 0700 — including a copy an earlier run made 0755."""
+    os.makedirs(CFG, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(CFG, 0o700)
+    except OSError:
+        pass
+
+
+def open_private(path, append=False):
+    """Open for writing at 0600 from the moment it is created.
+
+    Under the default umask a plain open() exposes the file as 0644 until a
+    chmod() runs after the content is already on disk, and this directory holds
+    account passwords, pbd session tokens and mail.tm passwords.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    return os.fdopen(os.open(path, flags, 0o600), "a" if append else "w")
+
+
 def record_throttle():
     """Remember which IP the site flagged, so the next run can warn."""
     try:
@@ -145,8 +165,8 @@ def observe_networks():
             known.append(cidr)
             added.append(cidr)
     if added:
-        os.makedirs(CFG, exist_ok=True)
-        with open(ALLOW_FILE, "w", encoding="utf-8") as f:
+        ensure_cfg()
+        with open_private(ALLOW_FILE) as f:
             for cidr in known:
                 f.write(cidr + "\n")
         detail(f"allowlist learned {', '.join(added)}")
@@ -543,9 +563,9 @@ def load_accounts():
 
 
 def save_accounts(accs):
-    os.makedirs(CFG, exist_ok=True)
+    ensure_cfg()
     tmp = ACC + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open_private(tmp) as f:
         f.write("# label\temail\tpassword\tpbd-user-id\tpbd-token\tdevice-id"
                 "\tmail-provider\tmail-password\n")
         for a in accs.values():
@@ -554,8 +574,7 @@ def save_accounts(accs):
                 a["pbd_token"], a["device_id"],
                 a.get("mail_provider", ""), a.get("mail_password", ""),
             ]) + "\n")
-    os.replace(tmp, ACC)
-    os.chmod(ACC, 0o600)
+    os.replace(tmp, ACC)  # keeps the 0600 mode tmp was created with
 
 
 def add_account(accs, label, raw_token, email="", password="",
@@ -598,19 +617,19 @@ def add_account(accs, label, raw_token, email="", password="",
 
 
 def append_keys(label, keys):
-    os.makedirs(CFG, exist_ok=True)
+    ensure_cfg()
     existing = set()
     if os.path.exists(KEYS):
         existing = {l.rstrip("\n") for l in open(KEYS, encoding="utf-8")}
     added = []
-    with open(KEYS, "a", encoding="utf-8") as f:
+    with open_private(KEYS, append=True) as f:
         for sk in keys:
             line = f"{label}|{sk}"
             if line not in existing:
                 f.write(line + "\n")
                 existing.add(line)
                 added.append(line)
-    os.chmod(KEYS, 0o600)
+    os.chmod(KEYS, 0o600)  # heals a keys.txt an earlier version left 0644
     return added
 
 
@@ -927,16 +946,17 @@ def report_account(label, email, minted, allow, reused, added, skipped, errors):
             log(f"  verify   {' · '.join(parts)}")
     if not USE_9ROUTER:
         return
-    parts = [f"{added[n]} → {n}" for n in nr9.NODES if added.get(n)]
+    landed = [f"{added[n]} → {n}" for n in nr9.NODES if added.get(n)]
+    parts = list(landed)
     if skipped:
         parts.append(f"{skipped} already present")
     if errors:
         parts.append(f"{len(errors)} failed")
-    if len(parts) == (1 if errors else 0):
+    if errors and not landed:
         # Nothing landed, and 9router is the reason (usually not running).
         log(f"  9router  skipped: {errors[0][:90]}")
     else:
-        log(f"  9router  {' · '.join(parts)}")
+        log(f"  9router  {' · '.join(parts) or 'nothing to push'}")
     for msg in errors:
         detail(f"    error: {msg}")
 
@@ -980,8 +1000,9 @@ def main():
         epilog="Keys never expire and carry an allowlist covering every /24 this "
                "machine has egressed from (learned per run, see allow.txt); each "
                "run also rewrites older keys to match. New keys are added to "
-               "9router automatically, balanced across DeepSeek-TR and "
-               "DeepSeek-TR-2. Accounts are paced 45-120 s apart (TR_PACE=0 "
+               "9router automatically, balanced across the nodes named in "
+               "~/.config/tokenrouter/nodes.txt (TR_9ROUTER_NODES overrides). "
+               "Accounts are paced 45-120 s apart (TR_PACE=0 "
                "disables) and the run stops if the site throttles verification "
                "mail. Add one proxy per line to ~/.config/tokenrouter/"
                "proxies.txt to give each signup its own egress, or set TR_PROXY. "
@@ -1050,7 +1071,7 @@ def main():
             log(f"  {msg}")
         return 1 if errors else 0
 
-    os.makedirs(CFG, exist_ok=True)
+    ensure_cfg()
     if not args.no_refresh and allow:
         try:
             updated, skipped, errors = refresh_keys(allow)

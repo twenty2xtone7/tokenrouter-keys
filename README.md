@@ -28,10 +28,16 @@ config/router.env.example           CPE re-dial credentials template
 - `nodriver`, `curl_cffi`
 - X11 or Xvfb (the launcher starts Xvfb when `DISPLAY` is unset)
 
+## Install
+
 ```bash
-python3 -m venv ~/.local/lib/EzSolver/.venv
-~/.local/lib/EzSolver/.venv/bin/pip install nodriver curl_cffi
+./install.sh            # --no-deps to skip venv + pip
 ```
+
+Copies `lib/tokenrouter/*.py` and `lib/ezsolver/solver.py` into
+`~/.local/lib/tokenrouter/` — the directory the CLI imports from — puts the CLI
+in `~/.local/bin/`, and creates `~/.local/lib/EzSolver/.venv` with `nodriver`
+and `curl_cffi`.
 
 ## Usage
 
@@ -95,7 +101,10 @@ expiring.
 
 ## 9router
 
-Keys are pushed to both configured TokenRouter endpoints, balanced per key.
+Keys are pushed to every node named in `~/.config/tokenrouter/nodes.txt` (one
+name per line, `#` for comments; `TR_9ROUTER_NODES=a,b` takes precedence),
+balanced per key. There is no built-in default: 9router renames provider nodes
+on re-install, so an unset list fails loudly instead of writing to a stale name.
 Credentials live in the 9router config, not here. `ninerouter.py` derives the
 CLI token from the machine id and the local CLI secret and pushes through
 `http://127.0.0.1:20128`.

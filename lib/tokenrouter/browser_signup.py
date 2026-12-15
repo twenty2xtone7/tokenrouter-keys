@@ -24,8 +24,13 @@ import sys
 import time
 import urllib.request
 
-EZS = "/home/twenty2xtone/.local/lib/EzSolver"
-sys.path.insert(0, EZS)
+EZS = os.path.join(os.path.expanduser("~"), ".local/lib/EzSolver")
+HERE = os.path.dirname(os.path.abspath(__file__))
+# solver.py sits beside this file in a deployed tree, under ../ezsolver in a
+# checkout, or in the EzSolver venv the README clones. The previous absolute
+# /home/<someone-else>/... only ever resolved on the author's machine.
+sys.path[:0] = [p for p in (HERE, os.path.join(HERE, os.pardir, "ezsolver"), EZS)
+                if os.path.isdir(p)]
 
 import solver  # noqa: E402  (nodriver launcher lives here)
 import identity  # noqa: E402  (per-account fingerprint, same dir)
