@@ -42,6 +42,17 @@ def log(*a):
     print("[signup]", *a, file=sys.stderr, flush=True)
 
 
+def brief(exc, limit=200):
+    """First non-empty line of an exception, or its repr when it has none.
+
+    `str(exc).splitlines()[0]` is empty for a message that starts with a
+    newline, which is the style of the CDP transport errors — that is how a
+    killed helper ended with "SIGNUP_ERROR:" and no reason after it.
+    """
+    line = next((l.strip() for l in str(exc).splitlines() if l.strip()), "")
+    return (line or repr(exc))[:limit]
+
+
 def latest_code(local, since=None):
     """The verification code from whichever mailbox this run is using.
 
@@ -940,7 +951,7 @@ async def main():
             tok = await attempt(mode, email, password, timeout, profile)
         except Exception as exc:
             last = exc
-            msg = str(exc).splitlines()[0][:200] if str(exc).strip() else repr(exc)
+            msg = brief(exc)
             log(f"attempt {k} failed: {msg}")
             shutil.rmtree(profile, ignore_errors=True)
             lower = msg.lower()
@@ -961,7 +972,7 @@ async def main():
                     print(tok, flush=True)
                     return
                 except Exception as exc2:
-                    log(f"login recovery failed: {str(exc2).splitlines()[0][:160] or repr(exc2)}")
+                    log(f"login recovery failed: {brief(exc2, 160)}")
             if k == 1 and retryable:
                 await asyncio.sleep(3)
                 continue
@@ -977,5 +988,5 @@ if __name__ == "__main__":
     except Exception as exc:
         # repr() when str() is empty: TimeoutError and the CDP transport errors
         # stringify to "", which is how this printed "SIGNUP_ERROR:" alone.
-        log("SIGNUP_ERROR:", str(exc).splitlines()[0][:300] if str(exc).strip() else repr(exc))
+        log("SIGNUP_ERROR:", brief(exc, 300))
         sys.exit(1)
