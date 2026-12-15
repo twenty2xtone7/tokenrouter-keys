@@ -30,6 +30,7 @@ import paths
 
 MAILTM = "https://api.mail.tm"
 MAILDROP = "https://api.maildrop.cc/graphql"
+IMAP_HOST = "imap.gmail.com"
 CODE_RE = re.compile(r"\b(\d{6,8})\b")
 
 
@@ -173,7 +174,75 @@ def _maildrop_messages(box):
 
 
 def messages(box):
+    if box.provider == "imap":
+        return [m for m in _imap_scan(box)]
     return _maildrop_messages(box) if box.provider == "maildrop" else _mailtm_messages(box)
+
+
+# --------------------------------------------------------------------------
+# imap: the site mails real domains, so a real mailbox has to be readable
+# --------------------------------------------------------------------------
+
+_imap_cache = {"at": 0.0, "msgs": []}
+
+
+def _header(msg, name):
+    from email.header import decode_header
+    parts = []
+    for text, charset in decode_header(msg.get(name, "")):
+        parts.append(text.decode(charset or "utf-8", "replace") if isinstance(text, bytes) else text)
+    return " ".join(parts)
+
+
+def _imap_body(msg):
+    chunks = []
+    for part in msg.walk():
+        if part.get_content_type() in ("text/plain", "text/html"):
+            raw = part.get_payload(decode=True) or b""
+            chunks.append(raw.decode(part.get_content_charset() or "utf-8", "replace"))
+    return "\n".join(chunks)
+
+
+def _imap_scan(box):
+    """The newest few messages, opening a session at most every 10 s.
+
+    latest_code() is polled every two seconds while a signup waits; a real
+    mailbox does not deserve an IMAP round trip per poll (Gmail throttles it),
+    and a failure has to read like the other providers' so the poller keeps
+    waiting instead of dying.
+    """
+    import email
+    import imaplib
+    if time.time() - _imap_cache["at"] < 10:
+        return _imap_cache["msgs"]
+    host = os.environ.get("TR_MAIL_IMAP_HOST") or IMAP_HOST
+    port = int(os.environ.get("TR_MAIL_IMAP_PORT") or 993)
+    found = []
+    try:
+        conn = imaplib.IMAP4_SSL(host, port, timeout=25)
+        try:
+            conn.login(os.environ.get("TR_MAIL_IMAP_USER") or box.address, box.password)
+            conn.select(os.environ.get("TR_MAIL_IMAP_FOLDER") or "INBOX", readonly=True)
+            day = time.strftime("%d-%b-%Y", time.localtime(time.time() - 86400))
+            _, data = conn.uid("search", None, "SINCE", day)
+            uids = (data[0] or b"").split()[-5:]
+            for uid in reversed(uids):
+                _, got = conn.uid("fetch", uid, "(RFC822)")
+                if not got or not got[0]:
+                    continue
+                msg = email.message_from_bytes(got[0][1])
+                found.append({"id": uid.decode(), "subject": _header(msg, "Subject"),
+                              "from": _header(msg, "From"), "date": _header(msg, "Date"),
+                              "text": _imap_body(msg)})
+        finally:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise MailError(f"imap {host}: {exc}") from exc
+    _imap_cache.update(at=time.time(), msgs=found)
+    return found
 
 
 def _as_text(value):
@@ -188,6 +257,11 @@ def _as_text(value):
 
 
 def message_text(box, mid):
+    if box.provider == "imap":
+        for msg in _imap_cache["msgs"]:
+            if msg["id"] == str(mid):
+                return msg["text"]
+        return ""
     if box.provider == "maildrop":
         query = ("query($m:String!,$id:String!)"
                  "{message(mailbox:$m,id:$id){subject data}}")

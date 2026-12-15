@@ -36,6 +36,9 @@ import ninerouter  # noqa: E402
 import paths  # noqa: E402
 import rotator  # noqa: E402
 
+# check_inboxes() replaces these with lambdas; later checks need the real ones.
+REAL_MESSAGES, REAL_TEXT = inboxes.messages, inboxes.message_text
+
 TMP = tempfile.mkdtemp(prefix="tr-selfcheck-")
 
 
@@ -202,10 +205,33 @@ def check_ninerouter():
     assert ninerouter._load_nodes() == (), "a missing nodes.txt must be empty"
 
 
+def check_imap():
+    import email as stdlib_email
+
+    inboxes.messages, inboxes.message_text = REAL_MESSAGES, REAL_TEXT
+
+    raw = (b"Subject: =?utf-8?q?Verify_your_email?=\r\n"
+           b"From: TokenRouter <no-reply@palebluedot.ai>\r\n"
+           b"MIME-Version: 1.0\r\n"
+           b'Content-Type: multipart/alternative; boundary="b"\r\n\r\n'
+           b"--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+           b"Your code is 739201\r\n--b--\r\n")
+    msg = stdlib_email.message_from_bytes(raw)
+    assert inboxes._header(msg, "Subject") == "Verify your email", inboxes._header(msg, "Subject")
+    assert "739201" in inboxes._imap_body(msg)
+
+    box = inboxes.Mailbox("imap", "someone@gmail.com", "app-password")
+    inboxes._imap_cache.update(at=__import__("time").time(), msgs=[
+        {"id": "7", "subject": "Verify your email", "from": "no-reply@palebluedot.ai",
+         "date": "", "text": "Your code is 739201"}])
+    assert inboxes.latest_code(box) == "739201"
+
+
 def main():
     check_paths()
     check_rotator()
     check_inboxes()
+    check_imap()
     check_ninerouter()
     check_cli()
     print("ok")
