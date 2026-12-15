@@ -246,11 +246,33 @@ def check_imap():
     assert inboxes.latest_code(own) == "222222"
 
 
+def check_mail_env():
+    # The app password comes from a 0600 file when it is not exported.
+    path = os.path.join(TMP, "mail.env")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("# mailbox\nTR_MAIL_PROVIDER=imap\nTR_MAIL_ADDR='someone@gmail.com'\n"
+                "TR_MAIL_PASS=abcd efgh ijkl mnop\n")
+    real_env = inboxes.MAIL_ENV
+    inboxes.MAIL_ENV = path
+    try:
+        for key in ("TR_MAIL_PROVIDER", "TR_MAIL_ADDR", "TR_MAIL_PASS"):
+            os.environ.pop(key, None)
+        box = inboxes.Mailbox.from_env()
+    finally:
+        inboxes.MAIL_ENV = real_env
+        for key in ("TR_MAIL_PROVIDER", "TR_MAIL_ADDR", "TR_MAIL_PASS"):
+            os.environ.pop(key, None)
+    assert box is not None and box.provider == "imap", box
+    assert box.address == "someone@gmail.com", box.address
+    assert box.password == "abcd efgh ijkl mnop", box.password
+
+
 def main():
     check_paths()
     check_rotator()
     check_inboxes()
     check_imap()
+    check_mail_env()
     check_ninerouter()
     check_cli()
     print("ok")

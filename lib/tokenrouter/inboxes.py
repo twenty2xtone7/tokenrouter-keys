@@ -31,7 +31,26 @@ import paths
 MAILTM = "https://api.mail.tm"
 MAILDROP = "https://api.maildrop.cc/graphql"
 IMAP_HOST = "imap.gmail.com"
+MAIL_ENV = os.path.join(paths.CFG, "mail.env")
 CODE_RE = re.compile(r"\b(\d{6,8})\b")
+
+
+def _load_mail_env():
+    """TR_MAIL_* from ~/.config/tokenrouter/mail.env when they are not exported.
+
+    An app password belongs in a 0600 file, not in a shell history and not in
+    a chat message.
+    """
+    try:
+        with open(MAIL_ENV, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        if "=" not in line or line.lstrip().startswith("#"):
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
 
 
 class MailError(Exception):
@@ -91,6 +110,7 @@ class Mailbox:
 
     @classmethod
     def from_env(cls):
+        _load_mail_env()
         addr = os.environ.get("TR_MAIL_ADDR", "")
         if not addr:
             return None
@@ -230,6 +250,8 @@ def _imap_scan(box):
     import imaplib
     if time.time() - _imap_cache["at"] < 10:
         return _imap_cache["msgs"]
+    if not box.password:
+        raise MailError(f"no app password: set TR_MAIL_PASS or write it to {MAIL_ENV}")
     host = os.environ.get("TR_MAIL_IMAP_HOST") or IMAP_HOST
     port = int(os.environ.get("TR_MAIL_IMAP_PORT") or 993)
     found = []
